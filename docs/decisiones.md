@@ -6115,7 +6115,7 @@ lotes paralelos— agotaron las conexiones.
     10 min y 20 min (la función tiene 30). Los scripts no pasan perfil: sin
     límite de sentencia. Y `application_name` (`paneles-api`,
     `paneles-tarea`) para ver en `pg_stat_activity` de quién es cada una.
-  - **El presupuesto** (`panel_api/conexiones.py`): `api` con
+  - **El presupuesto** (`functions/panel_api/conexiones.py`): `api` con
     `max_instances = 3` y `concurrency = 3` (9 conexiones), el webhook con 2,
     `procesaringesta` 3 y `procesarconsulta` 2: **16**, de 25 menos 3 del
     superusuario menos 6 para COLOQUIO y una consola. Una prueba falla si la
@@ -6133,8 +6133,11 @@ lotes paralelos— agotaron las conexiones.
   queda corto.
 
 **Dónde vive.** `db/boveda/0040_audiencia_en_una_sentencia.sql`,
-`functions/panel_api/encuestas.py`, `paneles.py`, `preferencias.py`,
-`canales_carga.py`, `db.py`, `conexiones.py`, `contexto.py`, `ruteo.py`,
-`functions/main.py`, `web/public/js/api.js`, `paginas/consultas.js`, `demo.js`.
+`functions/panel_api/encuestas.py`, `functions/panel_api/paneles.py`,
+`functions/panel_api/preferencias.py`, `functions/panel_api/canales_carga.py`,
+`functions/panel_api/db.py`, `functions/panel_api/conexiones.py`,
+`functions/panel_api/contexto.py`, `functions/panel_api/ruteo.py`,
+`functions/main.py`, `web/public/js/api.js`, `web/public/js/paginas/consultas.js`,
+`web/public/js/demo.js`.
 Pruebas: `functions/tests/test_pedido_agregar_audiencia.py`,
 `functions/tests/test_pantallas_agregar_audiencia.py`.
