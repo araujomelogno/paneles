@@ -911,9 +911,20 @@ def agregar_audiencia(ctx, actor, params, cuerpo, consulta):
         ctx.boveda, _entero(params["encuesta_id"]), cuerpo.get("resultado") or {},
         definicion=cuerpo.get("definicion"), actor=actor,
         cantidad=cuerpo.get("cantidad"),
-        segmento_completo=_bandera(cuerpo.get("segmento_completo")))
+        segmento_completo=_bandera(cuerpo.get("segmento_completo")),
+        # D100 · R-AUD.3 — por encima del umbral, en segundo plano.
+        encolador=ctx.encolador_audiencia)
     ctx.boveda.commit()
-    return 200, salida
+    return (202 if salida.get("diferido") else 200), salida
+
+
+@ruta("GET", "/encuestas/<encuesta_id>/audiencia/trabajos/<trabajo_id>", "fieldear",
+      requisito="R-AUD.3")
+def trabajo_de_audiencia(ctx, actor, params, cuerpo, consulta):
+    """El estado de un agregado grande: encolado, procesando, terminado (con
+    el mismo resultado que el agregado inmediato) o fallido (con el motivo)."""
+    return 200, encuestas.trabajo_de_audiencia(
+        ctx.boveda, _entero(params["encuesta_id"]), _entero(params["trabajo_id"]))
 
 
 @ruta("GET", "/encuestas/<encuesta_id>/audiencia", "leer", requisito="R-AU.2")

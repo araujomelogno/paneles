@@ -474,18 +474,22 @@ def convocar(conn, encuesta_id, ids_persona=None, todo_el_panel=False,
         conn, ids_persona, consentimiento.CONTACTO
     )
 
+    # D100 · R-AUD.1 — **una** sentencia para todas: con una por persona,
+    # unos cientos de viajes a la base por el conector de VPC pasaban el
+    # tiempo límite del pedido (502) y los reintentos agotaban las
+    # conexiones de la bóveda. No vuelvan al bucle.
     nuevas = 0
-    for id_persona in habilitadas:
-        nuevas += db.ejecutar(
+    if habilitadas:
+        nuevas = db.ejecutar(
             conn,
             """
             insert into participacion (encuesta_id, id_persona, convocado)
-                 values (%s, %s, true)
+            select %s, unnest(%s::uuid[]), true
             on conflict (encuesta_id, id_persona) do update
                   set convocado = true, convocado_en = now()
                 where not participacion.convocado
             """,
-            (encuesta_id, id_persona),
+            (encuesta_id, habilitadas),
         )
     if encuesta["estado"] == "borrador" and habilitadas:
         cambiar_estado(conn, encuesta_id, "en_campo", actor=actor)
@@ -657,13 +661,50 @@ def _seleccion_de_la_consulta(conn, resultado, definicion, cantidad=None,
     return ids, modo, semilla
 
 
+def huella_de_audiencia(encuesta_id, via, modo, semilla, ids):
+    """R-AUD.2 (D100) — identifica un paso: la misma selección (vía, modo,
+    semilla y personas) agregada otra vez es un reintento, no un paso nuevo."""
+    import hashlib
+    import json
+
+    return hashlib.sha256(json.dumps(
+        [int(encuesta_id), via, modo, semilla, sorted(str(i) for i in ids)],
+        separators=(",", ":")).encode()).hexdigest()
+
+
+def _paso_registrado(fila):
+    return {"en_la_seleccion": fila["en_la_seleccion"], "agregadas": fila["agregadas"],
+            "excluidas": fila["excluidas"], "modo": fila["modo"], "semilla": fila["semilla"],
+            "ya_registrado": True}
+
+
 def _sumar_audiencia(conn, encuesta, ids, modo, semilla, definicion, via, actor=None,
                      pedidas=None, fue_semantica=False):
     """Suma a la audiencia, por **el mismo camino que convocar** (lista negra
     y consentimiento de contacto), a quienes no estaban, y deja el paso
     registrado en `encuesta_audiencia_agregado`: quién, cuándo, la definición
     de la consulta, el modo, la semilla y cuántas personas. La audiencia se
-    reconstruye paso a paso."""
+    reconstruye paso a paso.
+
+    D100 · R-AUD.2 — **todo o nada**: las participaciones, el paso y su
+    reidentificación van en un `savepoint`; si algo falla a mitad, no queda
+    ninguna. Y un reintento del mismo paso (la misma huella) devuelve el
+    registro que ya existe sin escribir nada."""
+    huella = huella_de_audiencia(encuesta["id"], via, modo, semilla, ids)
+    previo = db.una(conn, """select * from encuesta_audiencia_agregado
+                              where encuesta_id = %s and huella = %s""",
+                    (encuesta["id"], huella))
+    if previo:
+        return _paso_registrado(previo)
+    with conn.transaction():
+        return _sumar_audiencia_en_transaccion(
+            conn, encuesta, ids, modo, semilla, definicion, via, actor=actor,
+            pedidas=pedidas, fue_semantica=fue_semantica, huella=huella)
+
+
+def _sumar_audiencia_en_transaccion(conn, encuesta, ids, modo, semilla, definicion, via,
+                                    actor=None, pedidas=None, fue_semantica=False,
+                                    huella=None):
     import json
 
     from . import auditoria
@@ -692,12 +733,12 @@ def _sumar_audiencia(conn, encuesta, ids, modo, semilla, definicion, via, actor=
         conn,
         """insert into encuesta_audiencia_agregado
                   (encuesta_id, via, modo, semilla, definicion, pedidas,
-                   en_la_seleccion, agregadas, excluidas, actor_uid, actor_email)
-           values (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb, %s, %s)""",
+                   en_la_seleccion, agregadas, excluidas, actor_uid, actor_email, huella)
+           values (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb, %s, %s, %s)""",
         (encuesta["id"], via, modo, semilla,
          json.dumps(definicion or {}, ensure_ascii=False, default=str), pedidas,
          len(ids), agregadas, json.dumps(excluidas), getattr(actor, "uid", None),
-         getattr(actor, "email", None)))
+         getattr(actor, "email", None), huella))
     if fue_semantica and ids:
         # Fijar una lista de personas a partir de una consulta semántica es,
         # como crear un panel desde ella (R3.11), el momento en que la
@@ -771,7 +812,8 @@ def crear_desde_consulta(conn, nombre, resultado, actor=None, fecha_campo=None,
 
 
 def agregar_audiencia_desde_consulta(conn, encuesta_id, resultado, definicion=None,
-                                     actor=None, cantidad=None, segmento_completo=False):
+                                     actor=None, cantidad=None, segmento_completo=False,
+                                     encolador=None):
     """R-AU.2 (D90) — «Agregar a la encuesta X» desde el resultado de una
     consulta: una cantidad (sorteada con semilla, o según el modo elegido en
     una semántica) o todo el segmento (sin criterios semánticos).
@@ -791,13 +833,170 @@ def agregar_audiencia_desde_consulta(conn, encuesta_id, resultado, definicion=No
         segmento_completo=segmento_completo)
     if not ids:
         raise DatosInvalidos("La selección no tiene ninguna persona para agregar.")
+    definicion = definicion or (resultado or {}).get("definicion")
+    fue_semantica = _fue_semantica(resultado, definicion)
+    if encolador is not None and len(ids) > umbral_de_audiencia_diferida():
+        # D100 · R-AUD.3 — lo grande, en segundo plano.
+        return encolar_audiencia(conn, encuesta, ids, modo, semilla, definicion,
+                                 "agregar_desde_consulta", actor=actor, pedidas=cantidad,
+                                 fue_semantica=fue_semantica, encolador=encolador)
     paso = _sumar_audiencia(
-        conn, encuesta, ids, modo, semilla,
-        definicion or (resultado or {}).get("definicion"), "agregar_desde_consulta",
-        actor=actor, pedidas=cantidad, fue_semantica=_fue_semantica(resultado, definicion))
+        conn, encuesta, ids, modo, semilla, definicion, "agregar_desde_consulta",
+        actor=actor, pedidas=cantidad, fue_semantica=fue_semantica)
     return {"encuesta_id": encuesta_id, **paso,
             "etiquetas": MOTIVOS_DE_AUDIENCIA,
             **conteos(conn, encuesta_id)}
+
+
+# ── D100 · R-AUD.3 · Un agregado grande, en segundo plano ────────────
+#
+# Con la inserción en una sola sentencia (R-AUD.1) unos miles de personas
+# entran en un segundo; igual, por encima del umbral el pedido no espera:
+# se encola **una** tarea que hace todo en **una** transacción (R-AUD.2: o
+# entran todas o ninguna). Por eso su avance es el estado —encolado,
+# procesando, terminado— y no un porcentaje por lotes: partirlo en lotes
+# rompería el «todo o nada». Va por la cola de la ingesta, con su `tipo`.
+
+AUDIENCIA_DIFERIDA_DESDE = 2000
+TIPO_TAREA_AUDIENCIA = "audiencia"
+INDICE_AUDIENCIA_ACTIVA = "audiencia_trabajo_uno_activo_por_encuesta"
+
+
+def umbral_de_audiencia_diferida():
+    import os
+
+    try:
+        return max(1, int(os.environ.get("AUDIENCIA_DIFERIDA_DESDE") or AUDIENCIA_DIFERIDA_DESDE))
+    except ValueError:
+        return AUDIENCIA_DIFERIDA_DESDE
+
+
+def crear_encolador_de_audiencia():
+    import os
+
+    from . import diferida
+
+    if (os.environ.get("ENCOLADOR_TAREAS") or "").lower() in ("memoria", "test"):
+        return diferida.EncoladorEnMemoria()
+    return diferida.EncoladorCloudTasks(prefijo="audiencia", tipo=TIPO_TAREA_AUDIENCIA)
+
+
+def _trabajo_de_audiencia(fila):
+    if not fila:
+        return None
+    return {"id": fila["id"], "encuesta_id": fila["encuesta_id"], "estado": fila["estado"],
+            "personas": fila["personas"], "resultado": fila["resultado"],
+            "error": fila["error"], "creado_en": fila["creado_en"].isoformat(),
+            "terminado_en": fila["terminado_en"].isoformat() if fila["terminado_en"] else None}
+
+
+def encolar_audiencia(conn, encuesta, ids, modo, semilla, definicion, via, actor=None,
+                      pedidas=None, fue_semantica=False, encolador=None):
+    """Encola el agregado con la selección **congelada** (la tarea no vuelve
+    a ejecutar la consulta). Un reintento del mismo paso devuelve el registro
+    (si ya terminó) o el trabajo en curso; otro paso mientras uno corre es un
+    409. Hace `commit`: la tarea tiene que encontrar la fila."""
+    import json
+
+    huella = huella_de_audiencia(encuesta["id"], via, modo, semilla, ids)
+    previo = db.una(conn, """select * from encuesta_audiencia_agregado
+                              where encuesta_id = %s and huella = %s""",
+                    (encuesta["id"], huella))
+    if previo:
+        return {"encuesta_id": encuesta["id"], **_paso_registrado(previo),
+                "etiquetas": MOTIVOS_DE_AUDIENCIA, **conteos(conn, encuesta["id"])}
+    activo = db.una(conn, """select * from audiencia_trabajo
+                              where encuesta_id = %s and estado in ('encolado', 'procesando')""",
+                    (encuesta["id"],))
+    if activo:
+        if activo["huella"] == huella:
+            return {"encuesta_id": encuesta["id"], "diferido": True,
+                    "trabajo": _trabajo_de_audiencia(activo)}
+        raise Conflicto("Ya hay un agregado de audiencia en curso para esta encuesta: "
+                        "esperá a que termine.",
+                        {"motivo": "audiencia_en_curso", "trabajo_id": activo["id"]})
+    pedido = {"ids": list(ids), "modo": modo, "semilla": semilla, "definicion": definicion,
+              "via": via, "pedidas": pedidas, "fue_semantica": bool(fue_semantica)}
+    try:
+        with conn.transaction():
+            fila = db.una(conn, """
+                insert into audiencia_trabajo
+                       (encuesta_id, huella, personas, pedido, actor_uid, actor_email)
+                values (%s, %s, %s, %s::jsonb, %s, %s) returning *
+            """, (encuesta["id"], huella, len(ids),
+                  json.dumps(pedido, ensure_ascii=False, default=str),
+                  getattr(actor, "uid", None), getattr(actor, "email", None)))
+    except Exception as error:  # noqa: BLE001
+        if INDICE_AUDIENCIA_ACTIVA in str(error):
+            raise Conflicto("Ya hay un agregado de audiencia en curso para esta encuesta: "
+                            "esperá a que termine.", {"motivo": "audiencia_en_curso"}) from None
+        raise
+    conn.commit()
+    try:
+        (encolador or crear_encolador_de_audiencia()).encolar(fila["id"], 0)
+    except Exception as error:  # noqa: BLE001
+        db.ejecutar(conn, """update audiencia_trabajo
+                                set estado = 'fallido', error = %s, terminado_en = now()
+                              where id = %s""",
+                    (f"No se pudo encolar: {getattr(error, 'mensaje', None) or error}"[:500],
+                     fila["id"]))
+        conn.commit()
+        raise Conflicto("No se pudo encolar el agregado de audiencia.",
+                        {"motivo": "sin_cola"}) from None
+    return {"encuesta_id": encuesta["id"], "diferido": True,
+            "trabajo": _trabajo_de_audiencia(fila)}
+
+
+def procesar_trabajo_de_audiencia(conn, trabajo_id):
+    """La tarea: el agregado entero en una transacción. Lo que falla deja el
+    trabajo `fallido` con el motivo y **ninguna** participación; reintentar
+    desde la consulta es seguro (la huella). No se propaga: reintentarlo solo
+    no lo arregla."""
+    fila = db.una(conn, "select * from audiencia_trabajo where id = %s", (trabajo_id,))
+    if not fila or fila["estado"] not in ("encolado", "procesando"):
+        return {"estado": "descartada"}
+    db.ejecutar(conn, """update audiencia_trabajo set estado = 'procesando',
+                                empezado_en = now() where id = %s""", (trabajo_id,))
+    conn.commit()
+    pedido = fila["pedido"]
+
+    class _Actor:
+        uid = fila["actor_uid"]
+        email = fila["actor_email"]
+
+    try:
+        encuesta = obtener(conn, fila["encuesta_id"])
+        paso = _sumar_audiencia(
+            conn, encuesta, pedido["ids"], pedido["modo"], pedido["semilla"],
+            pedido.get("definicion"), pedido["via"], actor=_Actor(),
+            pedidas=pedido.get("pedidas"), fue_semantica=pedido.get("fue_semantica"))
+        resultado = {"encuesta_id": fila["encuesta_id"], **paso,
+                     "etiquetas": MOTIVOS_DE_AUDIENCIA, **conteos(conn, fila["encuesta_id"])}
+        import json
+
+        db.ejecutar(conn, """update audiencia_trabajo
+                                set estado = 'terminado', resultado = %s::jsonb,
+                                    terminado_en = now() where id = %s""",
+                    (json.dumps(resultado, ensure_ascii=False, default=str), trabajo_id))
+        conn.commit()
+        return {"estado": "terminado"}
+    except Exception as error:  # noqa: BLE001
+        conn.rollback()
+        motivo = getattr(error, "mensaje", None) or f"{type(error).__name__}: {error}"
+        db.ejecutar(conn, """update audiencia_trabajo
+                                set estado = 'fallido', error = %s, terminado_en = now()
+                              where id = %s""", (str(motivo)[:500], trabajo_id))
+        conn.commit()
+        print(f"[audiencia] trabajo {trabajo_id} fallido: {type(error).__name__}")
+        return {"estado": "fallido"}
+
+
+def trabajo_de_audiencia(conn, encuesta_id, trabajo_id):
+    fila = db.una(conn, "select * from audiencia_trabajo where id = %s and encuesta_id = %s",
+                  (trabajo_id, encuesta_id))
+    if not fila:
+        raise NoEncontrado(f"No existe el agregado {trabajo_id} de esta encuesta.")
+    return _trabajo_de_audiencia(fila)
 
 
 MOTIVOS_DE_AUDIENCIA = {
@@ -1018,21 +1217,16 @@ def incorporar_al_panel(conn, encuesta, ids_persona):
         )
     }
 
-    nuevas, existentes, en_baja = 0, 0, []
-    for id_persona in ids:
-        estado = estados.get(id_persona)
-        if estado == "activo":
-            existentes += 1
-        elif estado == "baja":
-            en_baja.append(id_persona)
-        else:
-            db.ejecutar(
-                conn,
-                "insert into membresia (panel_id, id_persona) values (%s, %s) "
-                "on conflict (panel_id, id_persona) do nothing",
-                (encuesta["panel_id"], id_persona),
-            )
-            nuevas += 1
+    existentes = sum(1 for i in ids if estados.get(i) == "activo")
+    en_baja = [i for i in ids if estados.get(i) == "baja"]
+    faltan = [i for i in ids if i not in estados]
+    # D100 · R-AUD.1 — las altas, en una sola sentencia.
+    nuevas = db.ejecutar(
+        conn,
+        "insert into membresia (panel_id, id_persona) "
+        "select %s, unnest(%s::uuid[]) on conflict (panel_id, id_persona) do nothing",
+        (encuesta["panel_id"], faltan),
+    ) if faltan else 0
     return {"membresias_nuevas": nuevas, "membresias_existentes": existentes,
             "membresias_en_baja": en_baja}
 
@@ -1055,38 +1249,35 @@ def registrar_participacion_importada(conn, encuesta_id, ids_persona):
     if not ids_persona:
         return {"participaciones_nuevas": 0, "participaciones_actualizadas": 0}
 
-    nuevas, actualizadas = 0, 0
-    for id_persona in dict.fromkeys(str(i) for i in ids_persona):
-        creada = db.ejecutar(
-            conn,
-            """
-            insert into participacion
-                   (encuesta_id, id_persona, origen, respondio, respondio_en,
-                    convocado)
-                 values (%s, %s, 'importacion', true, now(), false)
-            on conflict (encuesta_id, id_persona) do nothing
-            """,
-            (encuesta_id, id_persona),
-        )
-        if creada:
-            nuevas += 1
-            continue
-        # Ya estaba: la convocó el sistema. Se marca que respondió sin tocar
-        # su origen, y `respondio_en` se conserva —una re-ingesta no debería
-        # mover la fecha de la primera respuesta.
+    # D100 · R-AUD.1 — dos sentencias para todo el lote, no dos por persona.
+    ids = list(dict.fromkeys(str(i) for i in ids_persona))
+    creadas = {str(f["id_persona"]) for f in db.todas(
+        conn,
+        """
+        insert into participacion
+               (encuesta_id, id_persona, origen, respondio, respondio_en, convocado)
+        select %s, unnest(%s::uuid[]), 'importacion', true, now(), false
+        on conflict (encuesta_id, id_persona) do nothing
+        returning id_persona
+        """,
+        (encuesta_id, ids))}
+    # Las que ya estaban: las convocó el sistema. Se marca que respondieron
+    # sin tocar su origen, y `respondio_en` se conserva —una re-ingesta no
+    # debería mover la fecha de la primera respuesta.
+    ya_estaban = [i for i in ids if i not in creadas]
+    if ya_estaban:
         db.ejecutar(
             conn,
             """
             update participacion
                set respondio = true,
                    respondio_en = coalesce(respondio_en, now())
-             where encuesta_id = %s and id_persona = %s
+             where encuesta_id = %s and id_persona = any(%s::uuid[])
             """,
-            (encuesta_id, id_persona),
+            (encuesta_id, ya_estaban),
         )
-        actualizadas += 1
-    return {"participaciones_nuevas": nuevas,
-            "participaciones_actualizadas": actualizadas}
+    return {"participaciones_nuevas": len(creadas),
+            "participaciones_actualizadas": len(ya_estaban)}
 
 
 def completar_demograficos(conn, filas, demograficas, columna_id, mapa,

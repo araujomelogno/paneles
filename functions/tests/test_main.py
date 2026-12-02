@@ -98,6 +98,8 @@ NO_SON_SECRETOS = frozenset({
     "ALCHEMER_REGION", "ALCHEMER_API_URL", "ALCHEMER_PARAMETRO",
     # D99 · R-ALB.3 — cuánto se espera a Alchemer en una llamada.
     "ALCHEMER_TIEMPO_S",
+    # D100 · R-AUD.3 — desde cuántas personas el agregado va en segundo plano.
+    "AUDIENCIA_DIFERIDA_DESDE",
     # R-WA.5 (D98) — cuánto se conserva lo de afuera y el aviso crudo. Son
     # plazos de conservación, no credenciales.
     "WHATSAPP_CONSERVAR_AFUERA_DIAS", "WHATSAPP_CONSERVAR_AVISO_DIAS",

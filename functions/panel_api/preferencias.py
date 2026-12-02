@@ -246,6 +246,39 @@ def otorgar(conn, id_persona, canal, version_texto=None, origen="edicion"):
     return _una(conn, id_persona, canal)
 
 
+def otorgar_a_varios(conn, ids_persona, canal, version_texto=None, origen="carga"):
+    """D100 · R-AUD.1 — `otorgar` para muchas personas en **una** sentencia
+    (los canales de una carga: con cuatro sentencias por persona, una carga de
+    miles se pasaba del tiempo).
+
+    **No reactiva a nadie** (`on conflict do nothing`): quien revocó el canal
+    se saltea, y quien lo tenía no se toca (R-CAN.3). La reactivación es de a
+    una persona, con `otorgar`. Quien llama ya separó a las personas sin el
+    dato que el canal exige (`canales_carga.clasificar`); igual se vuelve a
+    exigir acá, en la misma sentencia. Devuelve cuántas se registraron."""
+    canal = _validar_canal(canal)
+    ids = [str(i) for i in dict.fromkeys(ids_persona or [])]
+    if not ids:
+        return 0
+    if canal in EXIGEN_CELULAR:
+        validos = [str(f["id_persona"]) for f in db.todas(
+            conn, "select id_persona, celular from persona where id_persona = any(%s::uuid[])",
+            (ids,)) if normalizar_celular(f["celular"])]
+    else:
+        validos = [str(f["id_persona"]) for f in db.todas(
+            conn, "select id_persona from persona where id_persona = any(%s::uuid[])", (ids,))]
+    if not validos:
+        return 0
+    return db.ejecutar(
+        conn,
+        """
+        insert into preferencia_canal (id_persona, canal, estado, version_texto, origen)
+        select unnest(%s::uuid[]), %s, 'activa', %s, %s
+        on conflict (id_persona, canal) do nothing
+        """,
+        (validos, canal, version_texto, origen))
+
+
 def revocar(conn, id_persona, canal):
     """Deja de ser elegible para ese canal, **sin afectar los otros**."""
     canal = _validar_canal(canal)

@@ -690,7 +690,10 @@ const CATALOGO_ALCHEMER_DEMO = [
 ];
 /* Para las pruebas de pantalla: `alchemerLento` deja sin respuesta los
    pedidos que llaman a Alchemer, como un corte de 60 s. */
-export const ajustesDemo = { alchemerLento: false };
+export const ajustesDemo = { alchemerLento: false, audienciaDiferidaDesde: 2000 };
+// D100 · R-AUD.3 — los agregados grandes de la demo: avanzan de estado con
+// cada consulta, como la tarea de verdad.
+const trabajosDeAudienciaDemo = [];
 const sincronizacionDemo = {
   ultima: { id: 1, modo: 'completa', estado: 'terminada', paginas_total: 22,
             paginas_procesadas: 22, avance: 1, terminada_en: diasAtras(2 / 24),
@@ -1940,12 +1943,37 @@ export async function responder(metodo, camino, cuerpo = {}, consulta = {}) {
   if (partes[0] === 'encuestas' && partes[2] === 'audiencia') {
     const encuesta = bd.encuestas.find((e) => e.id === Number(partes[1]));
     if (!encuesta) throw new ErrorDemo('No existe la encuesta.', 404);
+    if (metodo === 'GET' && partes[3] === 'trabajos') {
+      const t = trabajosDeAudienciaDemo.find((x) => x.id === Number(partes[4]));
+      if (!t) throw new ErrorDemo('No existe ese agregado.', 404);
+      if (t.estado === 'encolado') t.estado = 'procesando';
+      else if (t.estado === 'procesando') {
+        Object.assign(t, { estado: 'terminado', terminado_en: ahora(), resultado: {
+          encuesta_id: encuesta.id, ...sumarAudienciaDemo(encuesta, t.cuerpo, 'agregar_desde_consulta'),
+          etiquetas: { ya_estaban: 'Ya estaban en la audiencia', en_lista_negra: 'En lista negra',
+                       sin_consentimiento: 'Sin consentimiento de contacto',
+                       no_encontrados: 'Ya no existen (se dieron de baja)' },
+          ...conteosDeEncuesta(encuesta.id) } });
+      }
+      const { cuerpo: _c, ...visible } = t;
+      return visible;
+    }
     if (metodo === 'GET') {
       return { items: bd.pasosDeAudiencia.filter((p) => p.encuesta_id === encuesta.id) };
     }
     if (encuesta.estado === 'cerrada') {
       throw new ErrorDemo('La encuesta está cerrada: no admite agregar audiencia.', 409,
                           { motivo: 'encuesta_cerrada' });
+    }
+    const pedidas = cuerpo.segmento_completo ? (cuerpo.resultado?.items || []).length
+      : Number(cuerpo.cantidad) || (cuerpo.resultado?.items || []).length;
+    if (pedidas > ajustesDemo.audienciaDiferidaDesde) {
+      const t = { id: trabajosDeAudienciaDemo.length + 1, encuesta_id: encuesta.id,
+                  estado: 'encolado', personas: pedidas, resultado: null, error: null,
+                  creado_en: ahora(), terminado_en: null, cuerpo };
+      trabajosDeAudienciaDemo.push(t);
+      const { cuerpo: _c, ...visible } = t;
+      return { encuesta_id: encuesta.id, diferido: true, trabajo: visible };
     }
     return {
       encuesta_id: encuesta.id,

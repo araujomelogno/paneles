@@ -179,9 +179,10 @@ def aplicar(conn, carga_id, ids, declaracion, via, actor=None, trabajo_id=None):
         return {}
     clasificacion = clasificar(conn, ids, declaracion)
     for canal, grupo in clasificacion.items():
-        for id_persona in grupo["registrar"]:
-            preferencias.otorgar(conn, id_persona, canal,
-                                 version_texto=declaracion[canal], origen=ORIGEN)
+        # D100 · R-AUD.1 — una sentencia por canal, no cuatro por persona.
+        # `otorgar_a_varios` no reactiva: quien revocó ya quedó afuera.
+        preferencias.otorgar_a_varios(conn, grupo["registrar"], canal,
+                                      version_texto=declaracion[canal], origen=ORIGEN)
     conteos = _conteos(clasificacion, declaracion)
     db.ejecutar(
         conn,

@@ -60,7 +60,9 @@ FASES_CON_PANTALLA = ("R7.", "R8.",
                       # WhatsApp.
                       "R-ALC.", "R-WA.",
                       # PEDIDO de búsqueda y enlaces de Alchemer (D99).
-                      "R-ALB.")
+                      "R-ALB.",
+                      # PEDIDO de agregar audiencia (D100): el agregado grande.
+                      "R-AUD.")
 
 # Rutas de estas fases que **no** tienen pantalla, con el motivo. Vacío hoy;
 # si alguna vez hace falta, el motivo va escrito acá y no en la memoria de

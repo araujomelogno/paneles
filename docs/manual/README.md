@@ -14,6 +14,14 @@ pantalla existe desde la fase 3 y el manual nunca la había cubierto. La parte
 de reglas se documenta breve, porque lo que se agregó en esta fase es el
 optimizador.
 
+> **Agregar audiencia sin cortes · 2026-12-02.** PEDIDO de agregar audiencia
+> (D100). La 5.14 suma que un agregado es **todo o nada**, que repetirlo no
+> duplica, que las listas de más de 2.000 personas van **en segundo plano**
+> con su estado, y qué hacer ante *«El servidor tardó demasiado en responder o
+> está ocupado»*. De paso, la 5.15 y la 5.16 vuelven a estar dentro de la
+> sección 5 (un cierre de sección de más las dejaba afuera). Sin capturas
+> nuevas; PDF regenerado.
+
 > **Búsqueda y enlaces de Alchemer · 2026-11-26.** PEDIDO de búsqueda (D99).
 > La 5.15 se reescribe: el campo acepta **la URL o el id** de la encuesta o
 > parte del título, que se busca en el **catálogo** (con «Actualizar» y su

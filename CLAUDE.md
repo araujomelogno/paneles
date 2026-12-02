@@ -833,6 +833,34 @@ Desde el PEDIDO de búsqueda de Alchemer (D99, `boveda/0039`):
   URL de Alchemer por su id y avisa por las plantillas de WhatsApp
   (`encuestas.avisos_de_url`), con la revisión en la misma ruta.
 
+## Lo masivo va en una sentencia, y la bóveda tiene 25 conexiones
+
+Desde el PEDIDO de agregar audiencia (D100, `boveda/0040`): una
+participación por persona en un bucle hizo que agregar unos cientos de
+personas diera 502 y que los reintentos agotaran las conexiones de la bóveda.
+
+- **Nada masivo escribe de a una persona.** `convocar`, `incorporar_al_panel`,
+  `registrar_participacion_importada`, `paneles.desde_consulta` y los canales
+  de una carga (`preferencias.otorgar_a_varios`) van con `unnest(%s::uuid[])`
+  en una sentencia, y hay pruebas que cuentan sentencias. Las excepciones son
+  deliberadas: el envío (cada persona se commitea apenas sale) y las bajas de
+  un borrado de carga (cada una es una baja entera, en lotes diferidos).
+- **Agregar audiencia es todo o nada** (un `savepoint`) y un reintento del
+  mismo paso no duplica: `encuesta_audiencia_agregado.huella` es única por
+  encuesta. Por encima de `AUDIENCIA_DIFERIDA_DESDE` corre como **una** tarea
+  y **una** transacción (`audiencia_trabajo`): su avance es el estado, no un
+  porcentaje. No lo partan en lotes.
+- **Toda conexión tiene sus tiempos** (`db.PERFILES`: `api` y `tarea`) y su
+  `application_name`. Una función nueva abre la base con
+  `contexto.abrir(..., perfil=…)`; un script, sin perfil.
+- **Lo que paneles abre a la vez tiene un tope** (`conexiones.presupuesto()`,
+  16 de 25): `max_instances` y `concurrency` de `api` y del webhook, y la
+  concurrencia de las colas. Subir uno sin bajar otro rompe una prueba; si no
+  alcanza, la bóveda pasa a `db-g1-small`.
+- **Los errores de la base que no son bugs** (sin conexiones, sentencia
+  cortada) vuelven como 503 con un mensaje (`db.traducir_error`), y la
+  pantalla explica un 502 sin cuerpo (`api.mensajeSinCuerpo`).
+
 ## Reglas de negocio que el código debe respetar
 
 - No se puede convocar ni incluir en muestreo a una persona sin `consentimiento` **vigente** para la finalidad correspondiente.
