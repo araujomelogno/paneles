@@ -75,6 +75,8 @@ TABLAS_BOVEDA = [
     "whatsapp_entrante", "whatsapp_estado", "whatsapp_exportacion",
     # D99 — el catálogo de Alchemer y sus sincronizaciones.
     "alchemer_encuesta", "alchemer_sincronizacion", "alchemer_sincronizacion_pagina",
+    # D100 — el agregado de audiencia en segundo plano.
+    "audiencia_trabajo",
 ]
 
 # R3.14 — el catálogo de atributos **no** se trunca: `sexo`, `localidad`,
@@ -313,6 +315,15 @@ class ContextoDePrueba:
         return self._encolador
 
     _encolador_alchemer = None
+    _encolador_audiencia = None
+
+    @property
+    def encolador_audiencia(self):
+        from panel_api import diferida
+
+        if self._encolador_audiencia is None:
+            self._encolador_audiencia = diferida.EncoladorEnMemoria()
+        return self._encolador_audiencia
 
     @property
     def encolador_alchemer(self):

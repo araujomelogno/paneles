@@ -14,7 +14,7 @@ import traceback
 import firebase_admin
 from firebase_functions import https_fn, options, tasks_fn
 
-from panel_api import auth, config, contexto, esquema, ruteo
+from panel_api import auth, conexiones, config, contexto, db, esquema, ruteo
 from panel_api.errores import ErrorApi
 
 # Idempotente: el descubrimiento de funciones y el emulador pueden cargar
@@ -107,13 +107,21 @@ SECRETOS = [
 
 PREFIJO = "/api"
 
+# ── D100 · R-AUD.4 · El presupuesto de conexiones de la bóveda ────────
+#
+# Cada pedido o tarea en curso tiene una conexión a la bóveda (25 en total,
+# 3 del superusuario). Cuántos corren a la vez se fija acá, al desplegar, y
+# `panel_api/conexiones.py` suma el total contra el tope (una prueba lo
+# vigila). Se leen del entorno **del deploy**, como `VPC_CONNECTOR`.
+PRESUPUESTO = conexiones.presupuesto()
+
 # ── Ingesta diferida ────────────────────────────────────────────────
 #
 # Cuántos lotes se procesan a la vez. Tres es conservador a propósito: el
 # techo real no es la función sino los límites de tasa del proveedor de
 # embeddings y la instancia de la base. Con `paneles-semantica` en un tier
 # chico, subir esto degrada o fuerza a agrandarla.
-TAREAS_EN_PARALELO = int(os.environ.get("TAREAS_EN_PARALELO", "3"))
+TAREAS_EN_PARALELO = PRESUPUESTO["tareas_en_paralelo"]
 
 # Cuántas veces se reintenta un lote antes de darlo por fallido. Aplica solo
 # a lo transitorio: un error de datos no propaga excepción y por lo tanto no
@@ -174,6 +182,13 @@ def _camino_de(req):
     # instancias que ya sirvieron una ingesta.
     memory=options.MemoryOption.GB_1,
     timeout_sec=300,
+    # D100 · R-AUD.4 — cuántos pedidos a la vez, como mucho: cada uno es una
+    # conexión a la bóveda. Sin tope, Cloud Run abre instancias y cada una
+    # atiende decenas de pedidos, y la bóveda (25 conexiones) se agota.
+    # `concurrency` mayor que 1 exige una CPU entera.
+    max_instances=PRESUPUESTO["api_max_instancias"],
+    concurrency=PRESUPUESTO["api_concurrencia"],
+    cpu=1,
 )
 def api(req: https_fn.Request) -> https_fn.Response:
     if req.method == "OPTIONS":
@@ -208,7 +223,7 @@ def api(req: https_fn.Request) -> https_fn.Response:
 
     try:
         cfg = config.cargar()
-        with contexto.abrir(cfg, origen=_origen_de(req)) as ctx:
+        with contexto.abrir(cfg, origen=_origen_de(req), perfil="api") as ctx:
             status, respuesta = ruteo.despachar(
                 req.method, _camino_de(req), cuerpo, consulta, actor, ctx
             )
@@ -218,6 +233,13 @@ def api(req: https_fn.Request) -> https_fn.Response:
     except config.ErrorConfig as error:
         return _json(500, {"error": "config", "mensaje": str(error)})
     except Exception as error:  # noqa: BLE001
+        # D100 · R-AUD.4 — sin conexiones libres o una sentencia cortada por
+        # tiempo no son bugs: un 503 con un mensaje que se entiende, en
+        # lugar de un 500 o de que Hosting corte con un 502 mudo.
+        traducido = db.traducir_error(error)
+        if traducido:
+            print(f"[api] {traducido[1]['error']}: {type(error).__name__}")
+            return _json(*traducido)
         # Con el traceback: sin él, un 500 obliga a reproducir el caso a
         # ciegas. No lleva datos de la request —`format_exc()` imprime el
         # código, no los valores—, así que no filtra PII al log.
@@ -301,18 +323,26 @@ def procesaringesta(req: https_fn.CallableRequest) -> dict:
         return {"estado": "descartada"}
 
     cfg = config.cargar()
+    if datos.get("tipo") == "audiencia":
+        # D100 · R-AUD.3 — un agregado de audiencia grande: una tarea, una
+        # transacción (todas o ninguna).
+        from panel_api import encuestas
+
+        with contexto.abrir(cfg, perfil="tarea") as ctx:
+            return encuestas.procesar_trabajo_de_audiencia(ctx.boveda, int(trabajo_id))
+
     if datos.get("tipo") == "alchemer_catalogo":
         # D99 · R-ALB.2 — una página de la sincronización del catálogo de
         # Alchemer. Misma cola y misma cuenta que la ingesta: no hace falta
         # otra cola ni otro secreto. Solo usa la bóveda.
         from panel_api import alchemer_catalogo
 
-        with contexto.abrir(cfg) as ctx:
+        with contexto.abrir(cfg, perfil="tarea") as ctx:
             return alchemer_catalogo.procesar_pagina(
                 ctx.boveda, int(trabajo_id), int(indice),
                 encolador=alchemer_catalogo.crear_encolador())
 
-    with contexto.abrir(cfg) as ctx:
+    with contexto.abrir(cfg, perfil="tarea") as ctx:
         return diferida.procesar_lote(
             ctx.boveda, ctx.semantica, int(trabajo_id), int(indice),
             proveedor=ctx.embeddings)
@@ -330,7 +360,7 @@ def procesaringesta(req: https_fn.CallableRequest) -> dict:
 # antes de cada lote sobre la suma de los anteriores, y con N tareas en
 # paralelo el desvío posible es de N lotes. Con 2 y lotes de 100 unidades es
 # del orden de centavos. Subirla acelera y agranda ese desvío.
-CONSULTA_TAREAS_EN_PARALELO = int(os.environ.get("CONSULTA_TAREAS_EN_PARALELO", "2"))
+CONSULTA_TAREAS_EN_PARALELO = PRESUPUESTO["consulta_tareas_en_paralelo"]
 
 
 @tasks_fn.on_task_dispatched(
@@ -362,7 +392,7 @@ def procesarconsulta(req: https_fn.CallableRequest) -> dict:
         return {"estado": "descartada"}
 
     cfg = config.cargar()
-    with contexto.abrir(cfg) as ctx:
+    with contexto.abrir(cfg, perfil="tarea") as ctx:
         salida = consulta_completa.procesar_lote(
             ctx.boveda, ctx.semantica, str(ejecucion_id), int(indice),
             reranker=ctx.reranker, verificador=ctx.verificador)
@@ -402,13 +432,17 @@ def procesarconsulta(req: https_fn.CallableRequest) -> dict:
     ),
     memory=options.MemoryOption.MB_512,
     timeout_sec=60,
+    # D100 — una conexión por aviso, y pocas a la vez: Meta reintenta lo
+    # que no se pudo recibir.
+    max_instances=PRESUPUESTO["webhook_max_instancias"],
+    concurrency=1,
 )
 def whatsappwebhook(req: https_fn.Request) -> https_fn.Response:
     from panel_api import bandeja_whatsapp
 
     try:
         cfg = config.cargar()
-        with contexto.abrir(cfg) as ctx:
+        with contexto.abrir(cfg, perfil="api") as ctx:
             status, texto = bandeja_whatsapp.atender(
                 ctx.boveda, req.method, dict(req.args or {}),
                 req.get_data(cache=True) or b"", req.headers)

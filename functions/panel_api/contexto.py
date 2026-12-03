@@ -65,7 +65,8 @@ class Contexto:
         if self._semantica is None:
             cfg = self.cfg or config.cargar()
             self._semantica = self._pila.enter_context(
-                db.conectar(cfg.dsn_semantica, "semántico"))
+                db.conectar(cfg.dsn_semantica, "semántico",
+                            perfil=getattr(self, "perfil", None)))
         return self._semantica
 
     @property
@@ -111,6 +112,13 @@ class Contexto:
         return self._encolador
 
     @property
+    def encolador_audiencia(self):
+        """D100 — el agregado de audiencia grande: la cola de la ingesta."""
+        from . import encuestas
+
+        return encuestas.crear_encolador_de_audiencia()
+
+    @property
     def encolador_alchemer(self):
         """D99 — la sincronización del catálogo de Alchemer: la misma cola
         que la ingesta, con su `tipo`."""
@@ -137,10 +145,13 @@ class Contexto:
 
 
 @contextlib.contextmanager
-def abrir(cfg=None, origen=None):
+def abrir(cfg=None, origen=None, perfil=None):
+    """`perfil` fija los tiempos máximos de las conexiones (`db.PERFILES`,
+    D100): `api` para lo que atiende una request, `tarea` para Cloud Tasks."""
     cfg = cfg or config.cargar()
-    with db.conectar(cfg.dsn_boveda, "bóveda") as conn_boveda:
+    with db.conectar(cfg.dsn_boveda, "bóveda", perfil=perfil) as conn_boveda:
         ctx = Contexto(conn_boveda, cfg, origen=origen)
+        ctx.perfil = perfil
         try:
             yield ctx
         finally:

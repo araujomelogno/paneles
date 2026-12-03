@@ -281,17 +281,16 @@ def desde_consulta(conn, nombre, resultado, definicion=None, descripcion=None,
             (ids,),
         )
     }
-    altas, ya_estaban = [], []
-    for id_persona in ids:
-        if id_persona not in existentes:
-            continue
-        agregado = db.ejecutar(
-            conn,
-            "insert into membresia (panel_id, id_persona) values (%s, %s) "
-            "on conflict (panel_id, id_persona) do nothing",
-            (panel_id, id_persona),
-        )
-        (altas if agregado else ya_estaban).append(id_persona)
+    # D100 · R-AUD.1 — las membresías, en una sola sentencia.
+    validos = [i for i in ids if i in existentes]
+    agregados = {str(f["id_persona"]) for f in db.todas(
+        conn,
+        "insert into membresia (panel_id, id_persona) "
+        "select %s, unnest(%s::uuid[]) on conflict (panel_id, id_persona) do nothing "
+        "returning id_persona",
+        (panel_id, validos))} if validos else set()
+    altas = [i for i in validos if i in agregados]
+    ya_estaban = [i for i in validos if i not in agregados]
 
     # Quién puede ser convocado y quién no. El gate de R1.3 sigue aplicando:
     # la membresía puede existir sin consentimiento, la convocatoria no.

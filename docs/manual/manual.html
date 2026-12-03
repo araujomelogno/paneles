@@ -41,7 +41,7 @@
     <li><a href="#s4"><span><span class="num">4</span> Paneles</span></a>
       <ul><li>Crear · Agregar miembros · Dar de baja una membresía · Archivar</li></ul></li>
     <li><a href="#s5"><span><span class="num">5</span> Encuestas</span></a>
-      <ul><li>Crear una encuesta de panel o independiente · Filtrar el listado · Convocar · Exportar la muestra · Ingestar respuestas · Archivos de SPSS y alta de panelistas · Enviar por WhatsApp Flow · Verificar el cruce · Calidad del dato y vista previa · Corregir y reprocesar un estudio · Varias cargas en un estudio · Encuesta desde una consulta · Borrar una encuesta o una carga · Mensajes y la lista de la encuesta · Agregar audiencia desde una consulta · Elegir la encuesta de Alchemer (URL, catálogo y enlaces) · Obtener las respuestas de WhatsApp</li></ul></li>
+      <ul><li>Crear una encuesta de panel o independiente · Filtrar el listado · Convocar · Exportar la muestra · Ingestar respuestas · Archivos de SPSS y alta de panelistas · Enviar por WhatsApp Flow · Verificar el cruce · Calidad del dato y vista previa · Corregir y reprocesar un estudio · Varias cargas en un estudio · Encuesta desde una consulta · Borrar una encuesta o una carga · Mensajes y la lista de la encuesta · Agregar audiencia desde una consulta (todo o nada, en segundo plano si es grande) · Elegir la encuesta de Alchemer (URL, catálogo y enlaces) · Obtener las respuestas de WhatsApp</li></ul></li>
     <li><a href="#s6"><span><span class="num">6</span> Consultas</span></a>
       <ul><li>Buscar por significado · El ranking y la evidencia · Columnas ·
       La ficha desde un resultado · Exclusiones · Verificación incompleta ·
@@ -2530,7 +2530,25 @@
   definición de la consulta, el modo, la semilla y cuántas personas. La tabla
   <i>Cómo se armó la audiencia</i>, debajo de la lista, la reconstruye paso a
   paso.</p>
-</section>
+
+  <p><strong>Todo o nada.</strong> Un agregado entra entero o no entra: si algo
+  falla a mitad, no queda nadie agregado ni registrado. Y si se repite el mismo
+  agregado —por ejemplo, porque la pantalla dio error y se volvió a apretar—, el
+  sistema reconoce que ya estaba hecho y lo dice: <i>«Esta misma selección ya se
+  había agregado»</i>. No se duplica.</p>
+
+  <p><strong>Las listas grandes</strong> (más de 2.000 personas) se agregan en
+  segundo plano. La ventana muestra el estado —<i>En cola</i>, <i>Agregando</i>,
+  <i>Terminado</i>— y al terminar el mismo resumen de siempre. Se puede cerrar
+  la ventana: el agregado sigue y queda en la tabla de pasos. Mientras corre, la
+  encuesta no admite otro agregado.</p>
+
+  <div class="aviso info">
+    <div class="t">«El servidor tardó demasiado en responder o está ocupado»</div>
+    <p>Aparece si la base está saturada o un pedido se cortó por tiempo. Lo que se
+    estaba haciendo pudo no completarse: conviene mirar la encuesta (la lista o
+    la tabla de pasos) antes de repetirlo. Repetir un agregado es seguro.</p>
+  </div>
 
 
   <h3><span class="n">5.15</span> Elegir la encuesta de Alchemer</h3>

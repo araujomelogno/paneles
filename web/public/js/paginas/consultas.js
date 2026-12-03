@@ -2199,6 +2199,30 @@ async function crearEncuestaDesdeConsulta() {
    semilla, o según el modo de una semántica) o todo el segmento. Entra por
    el mismo camino que convocar, sin repetir a quien ya estaba, y queda
    registrado en la encuesta. */
+/* D100 · R-AUD.3 — el agregado grande, en segundo plano. Su avance es el
+   estado (es una sola transacción: todas o ninguna). */
+const ESTADOS_DE_AGREGADO = {
+  encolado: 'En cola', procesando: 'Agregando', terminado: 'Terminado', fallido: 'Falló',
+};
+async function seguirAgregado(encuestaId, trabajo, caja) {
+  let t = trabajo;
+  for (;;) {
+    $('#agregar-resultado', caja).innerHTML = `<p class="small" data-agregado-diferido>
+      ${esc(ESTADOS_DE_AGREGADO[t.estado] || t.estado)} · ${t.personas} personas, en segundo
+      plano. Podés cerrar esta ventana: el agregado sigue y queda registrado en la encuesta.</p>`;
+    if (t.estado === 'terminado') return t.resultado;
+    if (t.estado === 'fallido') {
+      throw new Error(`El agregado no se completó y no entró nadie: ${t.error || 'sin detalle'}. `
+        + 'Podés volver a intentarlo.');
+    }
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((r) => { setTimeout(r, 2000); });
+    if (!caja.isConnected) return null;
+    // eslint-disable-next-line no-await-in-loop
+    t = await api.encuestas.trabajoDeAudiencia(encuestaId, t.id);
+  }
+}
+
 function agregarALaEncuesta() {
   if (!agregandoA || !ultimoResultado?.items?.length) {
     toast('El resultado está vacío: no hay a quién agregar.', 'err');
@@ -2216,10 +2240,15 @@ function agregarALaEncuesta() {
           const boton = $('.modal-foot .btn-orange', c);
           boton.disabled = true;
           try {
-            const salida = await api.encuestas.agregarAudiencia(agregandoA.id, {
+            let salida = await api.encuestas.agregarAudiencia(agregandoA.id, {
               resultado: ultimoResultado, definicion: definicionDelResultado(),
               ...audienciaElegida(c) });
-            $('#agregar-alerta', c).innerHTML = '';
+            // D100 · R-AUD.3 — por encima del umbral corre en segundo plano:
+            // se sigue su estado hasta que termina (todas o ninguna).
+            if (salida.diferido) salida = await seguirAgregado(agregandoA.id, salida.trabajo, c);
+            if (!salida) return; // se cerró la ventana: el agregado sigue solo
+            $('#agregar-alerta', c).innerHTML = salida.ya_registrado ? alerta(
+              'Esta misma selección ya se había agregado: no se volvió a registrar.', 'info') : '';
             $('#agregar-resultado', c).innerHTML = `<div class="resultado" data-agregado>
                 <div class="r"><div class="r-num" data-agregadas>${salida.agregadas}</div>
                   <div class="r-label">Entraron</div></div>

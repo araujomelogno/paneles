@@ -241,6 +241,9 @@ MIGRACIONES_BOVEDA = (
         "encuesta.alchemer_enlace_id", "alchemer_encuesta", "alchemer_sincronizacion",
         "alchemer_sincronizacion_pagina",
     )),
+    ("0040_audiencia_en_una_sentencia.sql", (
+        "encuesta_audiencia_agregado.huella", "audiencia_trabajo",
+    )),
 )
 
 # Objetos que una migración creó y una posterior **retiró** (los tiró sin

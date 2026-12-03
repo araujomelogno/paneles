@@ -34,6 +34,18 @@ export class ErrorApi extends Error {
    respuesta se descarta. */
 export const MENSAJE_TIEMPO = 'Alchemer tardó demasiado en responder.';
 
+/* D100 · R-AUD.4 — cuando lo que vuelve no es del servidor sino de lo que
+   está adelante (Hosting corta a los 60 s con un 502/504 sin cuerpo), la
+   pantalla dice qué pasó en lugar de «Error 502». Lo que estaba haciendo pudo
+   haber terminado igual: por eso se pide revisar antes de repetir. */
+export function mensajeSinCuerpo(status) {
+  if ([502, 503, 504].includes(status)) {
+    return 'El servidor tardó demasiado en responder o está ocupado. La operación pudo '
+      + 'no completarse: revisá el resultado antes de repetirla.';
+  }
+  return `Error ${status}`;
+}
+
 function conTiempo(promesa, ms, mensaje = MENSAJE_TIEMPO) {
   if (!ms) return promesa;
   let reloj;
@@ -72,7 +84,8 @@ async function pedirSinTiempo(metodo, camino, { cuerpo, consulta } = {}) {
   try { datos = await respuesta.json(); } catch { /* respuesta sin cuerpo */ }
 
   if (!respuesta.ok) {
-    throw new ErrorApi(datos.mensaje || `Error ${respuesta.status}`, respuesta.status, datos);
+    throw new ErrorApi(datos.mensaje || mensajeSinCuerpo(respuesta.status),
+      respuesta.status, datos);
   }
   return datos;
 }
@@ -110,7 +123,7 @@ export async function subir(camino, cuerpo, { alSubir } = {}) {
       try { datos = JSON.parse(xhr.responseText); } catch { /* sin cuerpo */ }
       if (xhr.status >= 200 && xhr.status < 300) { resolver(datos); return; }
       rechazar(new ErrorApi(
-        datos.mensaje || `Error ${xhr.status}`, xhr.status, datos));
+        datos.mensaje || mensajeSinCuerpo(xhr.status), xhr.status, datos));
     };
     // Sin respuesta del servidor no hay status ni cuerpo: el caso típico es
     // que el cuerpo haya superado el límite de request y lo corte el hosting
@@ -286,6 +299,8 @@ export const encuestas = {
   /* R-AU.2 — sumar a la audiencia desde el resultado de una consulta: una
      `cantidad` sorteada o `segmento_completo`. Y cómo se armó, paso a paso. */
   agregarAudiencia: (id, cuerpo) => POST(`/encuestas/${id}/audiencia`, cuerpo),
+  /* D100 · R-AUD.3 — un agregado grande corre en segundo plano: su estado. */
+  trabajoDeAudiencia: (id, trabajoId) => GET(`/encuestas/${id}/audiencia/trabajos/${trabajoId}`),
   pasosDeAudiencia: (id) => GET(`/encuestas/${id}/audiencia`),
   /* R-EU.9 — borrar un estudio. La vista previa sale de la misma ruta. */
   previaDeBorrado: (id) => POST(`/encuestas/${id}/borrado`, { solo_revisar: true }),

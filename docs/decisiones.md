@@ -6068,3 +6068,76 @@ en lugar de `link_type`, y la `uri` viene sin esquema.
 `web/public/js/paginas/encuestas.js`, `demo.js`. Pruebas:
 `functions/tests/test_pedido_busqueda_alchemer.py`,
 `functions/tests/test_pantallas_busqueda_alchemer.py`.
+
+## D100 · Agregar audiencia en una sentencia, todo o nada, y un presupuesto de conexiones
+
+`specs/PEDIDO_agregar_audiencia_lento.md`. El 02/12 agregar unos cientos de
+personas desde una consulta demográfica devolvió 502 dos veces, y minutos
+después la bóveda (`db-f1-micro`, 25 conexiones) rechazaba conexiones nuevas.
+`encuestas.convocar` insertaba **una participación por persona**: un viaje a la
+base por cada una por el conector de VPC. El pedido se pasaba del tiempo, el
+proceso seguía con su conexión abierta, y los reintentos —con un envío en
+lotes paralelos— agotaron las conexiones.
+
+- **R-AUD.1 — una sentencia.** `convocar` inserta todas las participaciones con
+  un `insert … select unnest(%s::uuid[])`. Lo mismo `incorporar_al_panel`,
+  `registrar_participacion_importada` (dos sentencias por lote: insertar y
+  marcar las que ya estaban), `paneles.desde_consulta` y los canales de una
+  carga (`preferencias.otorgar_a_varios`, una por canal en lugar de cuatro por
+  persona). La lista negra y el consentimiento ya resolvían en una consulta.
+  Una prueba cuenta las sentencias: **no crecen con las personas**.
+  `otorgar_a_varios` usa `on conflict do nothing`: **no reactiva** a quien
+  revocó (R-CAN.3), aunque se lo pasen.
+- **Lo que queda de a una, a propósito**: el envío de mensajes (cada persona
+  se registra en `envio` y se commitea apenas sale: es lo que impide mandarle
+  dos veces, D85), las bajas de un borrado de carga (cada una es una baja
+  completa con su pendiente para COLOQUIO, en lotes de la vía diferida) y la
+  regularización transitoria de `sav`.
+- **R-AUD.2 — todo o nada, y el reintento no duplica.** El paso (las
+  participaciones, el cambio a «en campo», el registro en
+  `encuesta_audiencia_agregado` y la reidentificación) va en un `savepoint`.
+  Cada paso lleva su **huella** —sha256 de encuesta, vía, modo, semilla y
+  personas— con un índice único (`boveda/0040`): el reintento de un pedido
+  cortado encuentra el registro y lo devuelve (`ya_registrado`) sin escribir.
+- **R-AUD.3 — en segundo plano por encima de `AUDIENCIA_DIFERIDA_DESDE`**
+  (2.000). Es **una** tarea y **una** transacción (`audiencia_trabajo`, por la
+  cola de la ingesta con `tipo = audiencia`), así que el avance que se ve es el
+  estado —en cola, agregando, terminado o falló— y no un porcentaje: partirlo
+  en lotes rompería el «todo o nada». La selección se congela al pedirla. Uno
+  activo por encuesta (índice único parcial); el mismo pedido mientras corre
+  devuelve el mismo trabajo, otro es un 409. Con la inserción en una sentencia
+  miles de personas entran en un segundo: el diferido es la red, no la
+  solución.
+- **R-AUD.4 — cuidar las conexiones.**
+  - Toda conexión nace con `connect_timeout` (10 s), `statement_timeout` y
+    `idle_in_transaction_session_timeout` según quién la abre
+    (`db.PERFILES`): `api` 50 s y 3 min (Hosting corta a los 60 s), `tarea`
+    10 min y 20 min (la función tiene 30). Los scripts no pasan perfil: sin
+    límite de sentencia. Y `application_name` (`paneles-api`,
+    `paneles-tarea`) para ver en `pg_stat_activity` de quién es cada una.
+  - **El presupuesto** (`functions/panel_api/conexiones.py`): `api` con
+    `max_instances = 3` y `concurrency = 3` (9 conexiones), el webhook con 2,
+    `procesaringesta` 3 y `procesarconsulta` 2: **16**, de 25 menos 3 del
+    superusuario menos 6 para COLOQUIO y una consola. Una prueba falla si la
+    suma pasa el tope. Se fijan al desplegar (`API_MAX_INSTANCIAS`,
+    `API_CONCURRENCIA`, `WEBHOOK_MAX_INSTANCIAS`, `TAREAS_EN_PARALELO`,
+    `CONSULTA_TAREAS_EN_PARALELO`), como `VPC_CONNECTOR`. Antes no había tope
+    para `api`: Cloud Run abre instancias y cada una atiende decenas de pedidos.
+  - **Un error que se entiende.** Sin conexiones libres o una sentencia
+    cortada por tiempo vuelven como **503** con `base_ocupada` o
+    `tiempo_agotado` (`db.traducir_error`) y un mensaje sin el texto de la
+    base. Lo que devuelve Hosting sin cuerpo (502/503/504) la pantalla lo
+    explica (`api.mensajeSinCuerpo`) y pide revisar antes de repetir.
+- **Lo que no se hizo:** pasar la bóveda a `db-g1-small` (~US$ 24 por mes).
+  Con R-AUD.1 y R-AUD.4 no hace falta; es lo que corresponde si el presupuesto
+  queda corto.
+
+**Dónde vive.** `db/boveda/0040_audiencia_en_una_sentencia.sql`,
+`functions/panel_api/encuestas.py`, `functions/panel_api/paneles.py`,
+`functions/panel_api/preferencias.py`, `functions/panel_api/canales_carga.py`,
+`functions/panel_api/db.py`, `functions/panel_api/conexiones.py`,
+`functions/panel_api/contexto.py`, `functions/panel_api/ruteo.py`,
+`functions/main.py`, `web/public/js/api.js`, `web/public/js/paginas/consultas.js`,
+`web/public/js/demo.js`.
+Pruebas: `functions/tests/test_pedido_agregar_audiencia.py`,
+`functions/tests/test_pantallas_agregar_audiencia.py`.
