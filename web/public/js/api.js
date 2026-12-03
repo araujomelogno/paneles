@@ -314,7 +314,9 @@ export const encuestas = {
       ids_persona: idsPersona, todo_el_panel: !!todoElPanel,
     }),
   /* R-ENC.1 — de a 50, paginada en el servidor: `pagina`, `buscar`,
-     `respondio`, `convocado`, `mensaje_id` y `recibio`. */
+     `respondio`, `convocado`, `mensaje_id`, `recibio` y (R-SEG.1)
+     `estado_mensaje` (varios separados por coma: no_enviado, enviado,
+     entregado, leido, fallido; cuenta el último envío). */
   participacion: (id, consulta = {}) => GET(`/encuestas/${id}/participacion`, consulta),
   /* R-CF.1 — quién cambió el estado, cuándo, de qué a qué. */
   historialDeEstado: (id) => GET(`/encuestas/${id}/estados`),
@@ -360,6 +362,14 @@ export const consultas = {
     POST(`/consultas/ejecuciones/${id}/reintentar`,
       presupuestoUsd ? { presupuesto_usd: presupuestoUsd } : {}),
   cancelarEjecucion: (id) => POST(`/consultas/ejecuciones/${id}/cancelar`, {}),
+  /* R-CON.3 — la composición del resultado, resuelta en la bóveda: con la
+     `definicion` (demográfica, con su semilla) compara segmento y muestra;
+     con `ids_persona` (semántica) es la composición de esa gente. */
+  composicion: ({ definicion, idsPersona, dimensiones, cruce, umbralPp, cantidad } = {}) =>
+    POST('/consultas/composicion', {
+      definicion, ids_persona: idsPersona, dimensiones, cruce,
+      umbral_pp: umbralPp, cantidad,
+    }),
 };
 
 /* Traducir id_persona → datos de contacto. Es la única llamada de la Fase 2
@@ -504,6 +514,27 @@ export const mensajes = {
          { publico, solo_revisar: true }),
   enviar: (encuestaId, mensajeId, publico) =>
     POST(`/encuestas/${encuestaId}/mensajes/${mensajeId}/envio`, { publico }),
+  /* R-SEG.3 — a una persona de la convocatoria. Si ya lo recibió, la
+     previa lo dice y enviar exige `confirmarReenvio`. */
+  previaIndividual: (encuestaId, mensajeId, idPersona) =>
+    POST(`/encuestas/${encuestaId}/mensajes/${mensajeId}/envio`,
+         { publico: 'individual', id_persona: idPersona, solo_revisar: true }),
+  enviarIndividual: (encuestaId, mensajeId, idPersona, confirmarReenvio = false) =>
+    POST(`/encuestas/${encuestaId}/mensajes/${mensajeId}/envio`, {
+      publico: 'individual', id_persona: idPersona, confirmar_reenvio: confirmarReenvio,
+    }),
+  /* R-SEG.2 — cada lanzamiento, sus destinatarios y su CSV (auditado). */
+  lanzamientos: (encuestaId, mensajeId) =>
+    GET(`/encuestas/${encuestaId}/mensajes/${mensajeId}/lanzamientos`),
+  destinatarios: (encuestaId, mensajeId, trabajoId, consulta = {}) =>
+    GET(`/encuestas/${encuestaId}/mensajes/${mensajeId}/lanzamientos/${trabajoId}`, consulta),
+  csvDestinatarios: (encuestaId, mensajeId, trabajoId, filtro = {}) =>
+    POST(`/encuestas/${encuestaId}/mensajes/${mensajeId}/lanzamientos/${trabajoId}/csv`, filtro),
+  /* R-SEG.4 — a un número de prueba: no es una persona ni cuenta. */
+  pruebas: (encuestaId, mensajeId) =>
+    GET(`/encuestas/${encuestaId}/mensajes/${mensajeId}/pruebas`),
+  enviarPrueba: (encuestaId, mensajeId, celular, nombre) =>
+    POST(`/encuestas/${encuestaId}/mensajes/${mensajeId}/pruebas`, { celular, nombre }),
 };
 
 /* R3.14 — el catálogo de atributos demográficos.

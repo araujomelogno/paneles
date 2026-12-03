@@ -64,7 +64,11 @@ FASES_CON_PANTALLA = ("R7.", "R8.",
                       # PEDIDO de agregar audiencia (D100): el agregado grande.
                       "R-AUD.",
                       # PEDIDO de envíos trabados (D101): reanudar y cerrar.
-                      "R-ENV.")
+                      "R-ENV.",
+                      # SPEC_consultas_y_seguimiento_de_mensajes (D102 a
+                      # D105): composición del resultado, lanzamientos,
+                      # envío a una persona y de prueba.
+                      "R-CON.", "R-SEG.")
 
 # Rutas de estas fases que **no** tienen pantalla, con el motivo. Vacío hoy;
 # si alguna vez hace falta, el motivo va escrito acá y no en la memoria de

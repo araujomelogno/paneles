@@ -79,6 +79,10 @@ TABLAS_BOVEDA = [
     "audiencia_trabajo",
     # D101 — quién reanudó o cerró un trabajo trabado.
     "ingesta_intervencion",
+    # D104 / D105 — envíos de prueba, números sin WhatsApp y exportaciones de
+    # un lanzamiento. Cascadean desde el mensaje o la persona, pero se nombran
+    # para que el truncate no dependa de eso.
+    "envio_prueba", "celular_sin_whatsapp", "envio_exportacion",
 ]
 
 # R3.14 — el catálogo de atributos **no** se trunca: `sexo`, `localidad`,

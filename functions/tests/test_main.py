@@ -102,6 +102,11 @@ NO_SON_SECRETOS = frozenset({
     "AUDIENCIA_DIFERIDA_DESDE",
     # D101 · R-ENV.2 — después de cuántos minutos sin progreso un trabajo está trabado.
     "TRABAJO_TRABADO_MINUTOS",
+    # D102 · R-CON.3 — desde cuántos puntos una categoría de la muestra se
+    # aparta del segmento.
+    "COMPOSICION_UMBRAL_DIFERENCIA_PP",
+    # D105 · R-SEG.4 — cuántos envíos de prueba por mensaje y por día.
+    "MENSAJE_PRUEBAS_POR_DIA",
     # R-WA.5 (D98) — cuánto se conserva lo de afuera y el aviso crudo. Son
     # plazos de conservación, no credenciales.
     "WHATSAPP_CONSERVAR_AFUERA_DIAS", "WHATSAPP_CONSERVAR_AVISO_DIAS",

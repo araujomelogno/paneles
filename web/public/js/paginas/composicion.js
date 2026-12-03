@@ -376,7 +376,17 @@ const baseHtml = (n, chica) => `<span class="base ${chica ? 'base-chica' : ''}"
   ${chica ? 'data-base-chica title="Base chica: no saques conclusiones de tan pocos casos"' : ''}
   >base ${n}${chica ? ' ⚠' : ''}</span>`;
 
-function pintarCruce(cruce, { titulo = null, id = 'cruce' } = {}) {
+/* R-CON.3 — el resultado de una consulta usa los mismos cruces que esta
+   sección: un solo componente, la misma elección de vista. Quien lo usa
+   desde otra pantalla le pasa el catálogo y las vistas que dio el servidor. */
+export function configurarCruces(catalogoDeLaPantalla, vistas) {
+  if (catalogoDeLaPantalla?.length && !catalogoDeAtributos.length) {
+    catalogoDeAtributos = catalogoDeLaPantalla;
+  }
+  if (vistas) vistasDeCruce = vistas;
+}
+
+export function pintarCruce(cruce, { titulo = null, id = 'cruce' } = {}) {
   const [a, b] = cruce.dimensiones;
   const tabla = cruce.tabla;
   if (!tabla) return '';
@@ -432,18 +442,26 @@ function pintarCruce(cruce, { titulo = null, id = 'cruce' } = {}) {
   </div>`;
 }
 
+/* El título de cada cruce de una salida: respondentes y convocados en una
+   encuesta, muestra y segmento en el resultado de una consulta (R-CON.3). */
+export function opcionesDeCruce(salida, cual) {
+  if (cual === 'cruce-convocados') return { titulo: 'Convocados', id: cual };
+  if (cual === 'cruce-segmento') return { titulo: 'Segmento completo', id: cual };
+  return { titulo: salida.cruce_convocados ? 'Respondentes'
+    : salida.cruce_segmento ? 'Muestra' : null, id: cual };
+}
+
 /* Engancha el selector de vista de los cruces de la pantalla. */
-function engancharVistasDeCruce(caja, salida) {
+export function engancharVistasDeCruce(caja, salida) {
   $$('[data-vista-cruce]', caja).forEach((selector) => {
     selector.onchange = () => {
       elegirVista(selector.value);
       $$('[data-cruce]', caja).forEach((tarjeta) => {
         const cual = tarjeta.dataset.cruce;
-        const cruce = cual === 'cruce-convocados' ? salida.cruce_convocados : salida.cruce;
+        const cruce = cual === 'cruce-convocados' ? salida.cruce_convocados
+          : cual === 'cruce-segmento' ? salida.cruce_segmento : salida.cruce;
         const nueva = document.createElement('div');
-        nueva.innerHTML = pintarCruce(cruce, cual === 'cruce-convocados'
-          ? { titulo: 'Convocados', id: cual }
-          : { titulo: salida.cruce_convocados ? 'Respondentes' : null, id: cual });
+        nueva.innerHTML = pintarCruce(cruce, opcionesDeCruce(salida, cual));
         tarjeta.replaceWith(nueva.firstElementChild);
       });
       engancharVistasDeCruce(caja, salida);

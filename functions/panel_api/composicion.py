@@ -905,3 +905,191 @@ def _tasas_por_categoria(conn, encuesta_id, dimension):
         (encuesta_id,))
     return {c: n for c, n in _observada(conn, (desde, donde, params), dimension).items()
             if c != SIN_DATO}
+
+
+# ── R-CON.3 (D103) · La composición del resultado de una consulta ─────
+#
+# ¿La muestra que sorteé se parece al segmento? Antes de convocar, el
+# analista mira la composición del **segmento completo** al lado de la de la
+# **muestra** (la sorteada con la semilla vigente) y la diferencia por
+# categoría, marcando las que se apartan más de un umbral. Una consulta
+# semántica no tiene un segmento que sortear: se ve la composición de las
+# personas del resultado.
+#
+# Todo en la bóveda, con las mismas funciones de conteo que los demás
+# ámbitos (`_dimension`, `_cruce`): no toca el store semántico ni llama a
+# Claude. El segmento y la muestra salen de `demografia` —el mismo SQL y el
+# mismo orden de sorteo que el resultado—, no de una segunda definición.
+
+CONSULTA = "consulta"
+UMBRAL_DIFERENCIA_PP = 5.0
+"""Cuántos puntos porcentuales de diferencia entre la muestra y el segmento
+se marcan. Configurable (`COMPOSICION_UMBRAL_DIFERENCIA_PP`, o por pedido):
+la spec deja abierta la cifra (5 o 10) para Investigación."""
+MAXIMO_IDS_RESULTADO = 5000
+
+AVISO_CONSULTA_SEMANTICA = (
+    "Una consulta semántica no tiene un segmento que sortear: es la "
+    "composición de las personas del resultado que se ve."
+)
+AVISO_CONSULTA_MUESTRA = (
+    "La muestra es la sorteada con la semilla vigente: volver a sortear la "
+    "cambia. La diferencia se calcula entre quienes tienen el dato, en "
+    "puntos porcentuales."
+)
+
+
+def umbral_diferencia(valor=None, entorno=None):
+    """El umbral en puntos porcentuales: el pedido manda; si no, el entorno;
+    si no, 5."""
+    import os
+
+    entorno = os.environ if entorno is None else entorno
+    for crudo in (valor, entorno.get("COMPOSICION_UMBRAL_DIFERENCIA_PP") or UMBRAL_DIFERENCIA_PP):
+        if crudo in (None, ""):
+            continue
+        try:
+            umbral = float(crudo)
+        except (TypeError, ValueError):
+            raise DatosInvalidos(f"Umbral de diferencia inválido: {crudo!r}.") from None
+        if not 0 < umbral <= 100:
+            raise DatosInvalidos("El umbral de diferencia va de 0 a 100 puntos.")
+        return umbral
+    return UMBRAL_DIFERENCIA_PP
+
+
+def _universo_ids(ids):
+    return "from persona p", "p.id_persona = any(%s::uuid[])", ([str(i) for i in ids],)
+
+
+def _universo_segmento(conn, criterios, panel_id, finalidad):
+    sql, parametros = demografia._sql_segmento(
+        criterios, panel_id, finalidad, solo_ids=True,
+        catalogo_por_clave=demografia.catalogo(conn))
+    return "from persona p", f"p.id_persona in ({sql})", tuple(parametros)
+
+
+def _comparar(segmento, muestra, umbral):
+    """Une las categorías de las dos composiciones de una dimensión y marca
+    las que se apartan más que el umbral (en puntos)."""
+    de_muestra = {c["categoria"]: c for c in muestra["categorias"]}
+    categorias = []
+    for c in segmento["categorias"]:
+        m = de_muestra.pop(c["categoria"], None)
+        categorias.append((c, m))
+    for m in de_muestra.values():
+        categorias.append((None, m))
+    filas = []
+    for c, m in sorted(categorias, key=lambda par: (par[0] or par[1])["categoria"]):
+        p_seg = c["proporcion_observada"] if c else 0.0
+        p_mue = m["proporcion_observada"] if m else 0.0
+        diferencia = round((p_mue - p_seg) * 100, 1)
+        filas.append({
+            "categoria": (c or m)["categoria"],
+            "segmento": c["observados"] if c else 0,
+            "proporcion_segmento": p_seg,
+            "muestra": m["observados"] if m else 0,
+            "proporcion_muestra": p_mue,
+            "diferencia_pp": diferencia,
+            "se_aparta": abs(diferencia) > umbral,
+        })
+    return {
+        "dimension": segmento["dimension"],
+        "categorias": filas,
+        "sin_dato_segmento": segmento["sin_dato"],
+        "sin_dato_muestra": muestra["sin_dato"],
+        "se_apartan": sum(1 for f in filas if f["se_aparta"]),
+        # La misma lectura que la disimilitud de un panel contra su universo.
+        "disimilitud": round(sum(abs(f["proporcion_muestra"] - f["proporcion_segmento"])
+                                 for f in filas) / 2, 4),
+    }
+
+
+def composicion_de_consulta(conn, definicion=None, ids_persona=None, dimensiones=None,
+                            cruce_de=None, umbral=None, cantidad=None, entorno=None):
+    """R-CON.3 — la composición del resultado de una consulta.
+
+    * Sin criterios semánticos (`definicion` con su `semilla`): el segmento
+      completo, la muestra sorteada con esa semilla —la página que se ve, o
+      las primeras `cantidad` del sorteo— y la diferencia por categoría.
+    * Semántica (`ids_persona`, las del resultado): su composición.
+    """
+    from . import consultas
+
+    pedidas = _dimensiones_pedidas(conn, dimensiones)
+    umbral = umbral_diferencia(umbral, entorno)
+    if ids_persona is not None:
+        ids = list(dict.fromkeys(str(i) for i in ids_persona or []))
+        if len(ids) > MAXIMO_IDS_RESULTADO:
+            raise DatosInvalidos(f"Son más de {MAXIMO_IDS_RESULTADO} personas: la "
+                                 f"composición del resultado se pide por página.")
+        universo = _universo_ids(ids)
+        total = _contar(conn, universo)
+        salida = {
+            "ambito": {"tipo": CONSULTA, "id": None, "nombre": "Resultado de la consulta",
+                       "semantica": True},
+            "objetivo_admitido": False, "objetivo_cargado": False,
+            "miembros": total,
+            "dimensiones": [_dimension(conn, universo, d, {}, total,
+                                       motivo_sin_objetivo=AVISO_CONSULTA_SEMANTICA,
+                                       quienes="persona(s)") for d in pedidas],
+            "avisos": [AVISO_CONSULTA_SEMANTICA],
+        }
+        if cruce_de:
+            salida["cruce"] = {"ambito": salida["ambito"],
+                               **_cruce(conn, universo, cruce_de[0], cruce_de[1])}
+        return salida
+
+    if not isinstance(definicion, dict):
+        raise DatosInvalidos("Falta la definición de la consulta o las personas del resultado.")
+    normalizada = consultas.normalizar_definicion(definicion, conn)
+    if any(c["tipo"] == "semantico" for c in normalizada["criterios"]):
+        raise DatosInvalidos(
+            "Una consulta semántica no tiene un segmento que sortear: se pide la "
+            "composición de las personas del resultado (`ids_persona`).")
+    semilla = normalizada.get("semilla")
+    if not semilla:
+        raise DatosInvalidos("Falta la semilla del sorteo: la muestra es la sorteada con "
+                             "la semilla del resultado que se ve.", {"campo": "semilla"})
+    criterios = [c for c in normalizada["criterios"] if c["tipo"] == "demografico"]
+    finalidad = definicion.get("finalidad")
+    segmento = _universo_segmento(conn, criterios, normalizada["panel_id"], finalidad)
+    total_segmento = _contar(conn, segmento)
+    if cantidad:
+        cantidad = max(1, int(cantidad))
+        desde = 0
+    else:
+        cantidad = normalizada["limite"]
+        desde = (normalizada["pagina"] - 1) * normalizada["limite"]
+    ids = demografia.ids_del_segmento(
+        conn, criterios, panel_id=normalizada["panel_id"], finalidad=finalidad,
+        limite=cantidad + desde, semilla=semilla)[desde:]
+    muestra = _universo_ids(ids)
+    total_muestra = len(ids)
+    dimensiones_salida = []
+    for d in pedidas:
+        del_segmento = _dimension(conn, segmento, d, {}, total_segmento,
+                                  motivo_sin_objetivo=AVISO_CONSULTA_MUESTRA,
+                                  quienes="persona(s) del segmento")
+        de_muestra = _dimension(conn, muestra, d, {}, total_muestra,
+                                motivo_sin_objetivo=AVISO_CONSULTA_MUESTRA,
+                                quienes="persona(s) de la muestra")
+        dimensiones_salida.append(_comparar(del_segmento, de_muestra, umbral))
+    salida = {
+        "ambito": {"tipo": CONSULTA, "id": None, "nombre": "Resultado de la consulta",
+                   "semantica": False, "semilla": semilla},
+        "objetivo_admitido": False, "objetivo_cargado": False,
+        "segmento": total_segmento,
+        "muestra": total_muestra,
+        "muestra_desde": desde,
+        "umbral_pp": umbral,
+        "comparacion": dimensiones_salida,
+        "se_apartan": sum(d["se_apartan"] for d in dimensiones_salida),
+        "avisos": [AVISO_CONSULTA_MUESTRA],
+    }
+    if cruce_de:
+        salida["cruce"] = {"ambito": salida["ambito"],
+                           **_cruce(conn, muestra, cruce_de[0], cruce_de[1])}
+        salida["cruce_segmento"] = {"ambito": salida["ambito"],
+                                    **_cruce(conn, segmento, cruce_de[0], cruce_de[1])}
+    return salida

@@ -875,6 +875,44 @@ Desde el PEDIDO de envíos trabados (D101, `boveda/0041`):
   mismo trabajo, y por eso no le repite el mensaje a nadie con fila en `envio`.
 - `diferida.trabajo_activo` devuelve **`trabajo_id`**, no `id`.
 
+## El seguimiento de un mensaje, y lo que no es un envío
+
+Desde `SPEC_consultas_y_seguimiento_de_mensajes` (D102 a D105,
+`boveda/0042`):
+
+- **El estado de una persona con un mensaje es el de su último envío**
+  (`mensajes.estado_de_mensaje`; en SQL, `mensajes.condicion_de_estados`).
+  «No enviado» es no tener ninguno y «Con error» es que el último falló aunque
+  uno anterior haya llegado. Los cinco estados son una partición: el filtro,
+  los contadores y la fila leen esa definición. No escriban otra
+  («¿lo recibió?» con un `exists` sobre cualquier envío era el bug).
+- **Enviar a una persona es un envío** (`publico = individual`): vía
+  diferida, el mismo gate, la misma revalidación de D91 por lote, su fila en
+  `envio`. Si ya lo recibió, se confirma (`confirmar_reenvio`); no le
+  agreguen un camino directo.
+- **La prueba no es una persona** (`envio_prueba`): no crea participación ni
+  cuenta, y el botón lleva `mensajes.VALOR_DE_PRUEBA`, nunca un `id_persona`.
+  Es la **única** excepción deliberada a «no se mandan mensajes dentro de la
+  request», con tope por mensaje y día (`MENSAJE_PRUEBAS_POR_DIA`). No la
+  usen de modelo para otro envío.
+- **El código de Meta se guarda** (`envio.error_codigo`, al enviar y por el
+  webhook) y se traduce en `mensajes.MOTIVOS_DE_META`. Un 131026 marca
+  `celular_sin_whatsapp` por persona **y número**: excluye solo de WhatsApp,
+  en `mensajes._contactables` y no en `preferencias.filtrar_contactables`
+  (es un hecho del canal, no un consentimiento); cambiar de número o una
+  entrega posterior la levantan.
+- **El celular completo de la vista por envío** lo ve quien ve el contacto en
+  la ficha (`reidentificar`); el resto, enmascarado. El CSV es de
+  `enviar_mensajes` y deja su fila en `envio_exportacion`.
+- **La composición del resultado de una consulta se cuenta en la bóveda**
+  (`composicion.composicion_de_consulta`), con las funciones y el componente
+  de cruce de la sección Composición: la muestra es la página que se ve, por
+  la misma semilla. No abre el store semántico ni llama a Claude.
+- **Una definición se describe al leer** (`descripcion_consulta.describir`):
+  lo que ya no existe se muestra como se guardó y se marca, nunca es un
+  error. Un criterio categórico se elige con casillas y sigue siendo
+  `eq`/`in`/`not_in`: no cambien su forma, las consultas guardadas la usan.
+
 ## Reglas de negocio que el código debe respetar
 
 - No se puede convocar ni incluir en muestreo a una persona sin `consentimiento` **vigente** para la finalidad correspondiente.

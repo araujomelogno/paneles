@@ -37,7 +37,11 @@ regla de elegibilidad y el mismo registro en `envio`. Para uno de Flow, «Flow
 publicado y plantilla aprobada» se exige al guardar y al enviar.
 """
 
+import csv
+import io
 import json
+import os
+from datetime import datetime, timezone
 
 from . import db, diferida, encuestas, preferencias, whatsapp
 from .errores import Conflicto, DatosInvalidos, NoEncontrado
@@ -104,6 +108,100 @@ LEIDO = "leido"
 # `id_mensaje_meta`, así que sumarlos no exige migrar ni pierde lo enviado.
 RECIBIDOS = (ACEPTADO, ENTREGADO, LEIDO)
 
+# R-SEG.3 (D105) — el envío a una persona de la convocatoria. No es uno de
+# los cuatro públicos que se eligen para un envío masivo: se lanza desde la
+# fila de la persona.
+INDIVIDUAL = "individual"
+PUBLICO_INDIVIDUAL_ETIQUETA = "Una persona"
+
+# R-SEG.1 (D102) — qué le pasó a una persona con un mensaje, según su
+# **último** envío de ese mensaje. «No enviado» es no tener ninguno; un
+# fallido es «con error» aunque antes haya recibido otro, porque es lo último
+# que se sabe de ese número.
+NO_ENVIADO_AUN = "no_enviado"
+ENVIADO = "enviado"
+ESTADOS_DE_SEGUIMIENTO = {
+    NO_ENVIADO_AUN: "No enviado",
+    ENVIADO: "Enviado",
+    ENTREGADO: "Entregado",
+    LEIDO: "Leído",
+    FALLIDO: "Con error",
+}
+# Del estado de `envio` al de seguimiento: «aceptado» es «enviado» (Meta lo
+# tomó y todavía no confirmó la entrega).
+SEGUIMIENTO_DE_ESTADO = {ACEPTADO: ENVIADO, ENTREGADO: ENTREGADO, LEIDO: LEIDO,
+                         FALLIDO: FALLIDO}
+ESTADO_DE_SEGUIMIENTO = {v: k for k, v in SEGUIMIENTO_DE_ESTADO.items()}
+
+
+def seguimiento_de(estado_envio):
+    """El estado de seguimiento de un estado de `envio` (None → no enviado)."""
+    return SEGUIMIENTO_DE_ESTADO.get(estado_envio, NO_ENVIADO_AUN)
+
+
+def normalizar_estados(crudos):
+    """`"enviado,fallido"` o `["enviado", "fallido"]` → la lista validada."""
+    if crudos in (None, "", []):
+        return []
+    lista = crudos if isinstance(crudos, (list, tuple)) else str(crudos).split(",")
+    estados = [str(e).strip().lower() for e in lista if str(e).strip()]
+    desconocidos = [e for e in estados if e not in ESTADOS_DE_SEGUIMIENTO]
+    if desconocidos:
+        raise DatosInvalidos(f"Estado de mensaje desconocido: {desconocidos[0]!r}.",
+                             {"estados": list(ESTADOS_DE_SEGUIMIENTO)})
+    return list(dict.fromkeys(estados))
+
+
+# R-SEG.2 (D104) — los códigos de error de Meta, en palabras. Agrupar los
+# fallidos por motivo es lo que dice qué hacer con ellos: a un número sin
+# WhatsApp hay que llamarlo; a quien topó el límite de marketing, esperar.
+SIN_WHATSAPP = "131026"
+MOTIVOS_DE_META = {
+    SIN_WHATSAPP: "El número no tiene WhatsApp (o no puede recibir este mensaje)",
+    "131049": "Límite de mensajes de marketing para ese usuario",
+    "131050": "El usuario dejó de recibir mensajes de marketing",
+    "131048": "Límite por spam: Meta frenó los envíos de este número",
+    "131056": "Demasiados mensajes seguidos al mismo número",
+    "130429": "Límite de envíos de la cuenta alcanzado",
+    "131047": "Pasaron más de 24 horas desde el último mensaje del usuario",
+    "131021": "El destinatario es el mismo número que envía",
+    "131030": "El número no está en la lista permitida (cuenta de prueba)",
+    "131042": "Problema de pago en la cuenta de WhatsApp Business",
+    "131031": "La cuenta de WhatsApp Business está bloqueada",
+    "131000": "Error de Meta sin detalle",
+    "131008": "Falta un parámetro de la plantilla",
+    "131009": "Un parámetro de la plantilla no es válido",
+    "132000": "La cantidad de parámetros no coincide con la plantilla",
+    "132001": "La plantilla no existe en ese idioma",
+    "132005": "El texto de la plantilla con los parámetros es demasiado largo",
+    "132007": "El texto viola la política de formato de la plantilla",
+    "132012": "Un parámetro no tiene el formato que pide la plantilla",
+    "132015": "La plantilla está pausada",
+    "132016": "La plantilla está deshabilitada",
+    "133010": "El número de envío no está registrado",
+    "100": "Número inválido o parámetro inválido",
+}
+MOTIVO_SIN_CODIGO = "otro"
+
+
+def codigo_de_meta(error):
+    """El código de Meta de un error al enviar, si lo trae (`Conflicto` de
+    `whatsapp._pedir`, con `detalle.meta.code`)."""
+    detalle = getattr(error, "detalle", None) or {}
+    meta = detalle.get("meta") if isinstance(detalle, dict) else None
+    codigo = (meta or {}).get("code") if isinstance(meta, dict) else None
+    return str(codigo) if codigo not in (None, "") else None
+
+
+def motivo_de(codigo, error=None):
+    """`(clave, etiqueta)` del motivo de un fallido. Sin código, el texto tal
+    como llegó, agrupado como «otro»."""
+    if codigo and str(codigo) in MOTIVOS_DE_META:
+        return str(codigo), MOTIVOS_DE_META[str(codigo)]
+    if codigo:
+        return str(codigo), f"Error {codigo} de Meta" + (f": {error}" if error else "")
+    return MOTIVO_SIN_CODIGO, error or "Sin detalle"
+
 MOTIVOS_DE_EXCLUSION = {
     "lista_negra": "En lista negra",
     "sin_consentimiento": "Sin consentimiento de contacto",
@@ -113,6 +211,9 @@ MOTIVOS_DE_EXCLUSION = {
     "celular_invalido": "Celular inválido",
     "sin_email": "Sin correo",
     "no_existe": "Ya no existe (se dio de baja)",
+    # P1 (D104) — Meta ya informó que ese número no tiene WhatsApp: no se
+    # vuelve a pagar un mensaje que va a fallar.
+    "sin_whatsapp": "Meta informó que su número no tiene WhatsApp",
 }
 
 LIMITE_DIARIO_CORREO = 2000
@@ -141,6 +242,8 @@ def _serializar(fila, conteos=None):
         "creado_en": fila["creado_en"].isoformat(),
         "recibieron": conteos.get("recibieron", 0),
         "fallidos": conteos.get("fallidos", 0),
+        # R-SEG.1 / P1 — personas por el estado de su último envío.
+        "por_estado": conteos.get("por_estado") or {},
         "ultimo_envio": conteos.get("ultimo_envio"),
     }
 
@@ -167,8 +270,11 @@ def listar(conn, encuesta_id):
     encuestas.obtener(conn, encuesta_id)
     filas = db.todas(conn, "select * from encuesta_mensaje where encuesta_id = %s "
                            "order by creado_en, id", (encuesta_id,))
-    conteos = _conteos(conn, [f["id"] for f in filas])
-    return [_serializar(f, conteos.get(f["id"])) for f in filas]
+    ids = [f["id"] for f in filas]
+    conteos = _conteos(conn, ids)
+    por_estado = conteos_por_estado(conn, ids)
+    return [_serializar(f, {**(conteos.get(f["id"]) or {}),
+                            "por_estado": por_estado.get(f["id"], {})}) for f in filas]
 
 
 def obtener(conn, encuesta_id, mensaje_id):
@@ -432,7 +538,7 @@ def borrar(conn, encuesta_id, mensaje_id):
 #  R-CF.5 · Públicos, vista previa y envío
 # ════════════════════════════════════════════════════════════════════
 
-def publico(conn, encuesta_id, mensaje_id, cual):
+def publico(conn, encuesta_id, mensaje_id, cual, id_persona=None):
     """Los `id_persona` de un público. La audiencia es la participación de la
     encuesta: convocados y quienes respondieron.
 
@@ -440,7 +546,23 @@ def publico(conn, encuesta_id, mensaje_id, cual):
     - `no_enviado`: quienes no tienen un envío aceptado, entregado o leído
       **de este mensaje** (un fallido no cuenta), sin importar los demás.
     - `no_contestaron` / `respondieron`: según las respuestas **ingestadas**.
+    - `individual` (R-SEG.3): una persona de la convocatoria, `id_persona`.
     """
+    if cual == INDIVIDUAL:
+        if not id_persona:
+            raise DatosInvalidos("Falta a quién enviarle el mensaje.",
+                                 {"campo": "id_persona"})
+        try:
+            fila = db.una(conn, """select id_persona from participacion
+                                    where encuesta_id = %s and id_persona = %s""",
+                          (encuesta_id, str(id_persona)))
+        except Exception:  # noqa: BLE001 — un id que no es uuid no está
+            conn.rollback()
+            fila = None
+        if not fila:
+            raise NoEncontrado("Esa persona no está en la convocatoria de la encuesta.",
+                               {"id_persona": str(id_persona)})
+        return [str(fila["id_persona"])]
     if cual not in PUBLICOS:
         raise DatosInvalidos(f"Público desconocido: {cual!r}.", {"publicos": list(PUBLICOS)})
     condicion = {
@@ -462,9 +584,16 @@ def publico(conn, encuesta_id, mensaje_id, cual):
 
 def _contactables(conn, ids, canal):
     """La regla de siempre (R4.4, R-LN.2), más el correo presente para el
-    canal correo: `filtrar_contactables` no lo exige."""
+    canal correo: `filtrar_contactables` no lo exige. Y, por WhatsApp, quien
+    tiene su número marcado sin WhatsApp (P1, D104) queda afuera con ese
+    motivo: es un mensaje que se paga y va a fallar."""
     contactables, excluidos = preferencias.filtrar_contactables(
         conn, ids, PREFERENCIA_DE[canal])
+    if canal == WHATSAPP and contactables:
+        sin = numeros_sin_whatsapp(conn, contactables)
+        if sin:
+            excluidos.setdefault("sin_whatsapp", []).extend(sorted(sin))
+            contactables = [i for i in contactables if i not in sin]
     if canal == CORREO and contactables:
         con_correo = {str(f["id_persona"]) for f in db.todas(
             conn, """select id_persona from persona
@@ -540,12 +669,16 @@ def comparacion_de_url(mensaje, encuesta, plantilla):
             and boton.get("base") == encuesta.get("url_alchemer")}
 
 
-def previa(conn, encuesta_id, mensaje_id, cual, entorno=None, pedir=None):
+def previa(conn, encuesta_id, mensaje_id, cual, entorno=None, pedir=None,
+           id_persona=None):
     """R-CF.5 — a cuántos les va a llegar y quiénes quedan afuera, por
-    motivo, antes de confirmar. Sale de la misma ruta que envía."""
+    motivo, antes de confirmar. Sale de la misma ruta que envía.
+
+    R-SEG.3 — con `individual`, el de una persona: las mismas reglas, y si ya
+    lo recibió, cuándo y en qué estado (`ya_recibio`)."""
     encuesta = encuestas.obtener(conn, encuesta_id)
     mensaje = obtener(conn, encuesta_id, mensaje_id)
-    ids = publico(conn, encuesta_id, mensaje_id, cual)
+    ids = publico(conn, encuesta_id, mensaje_id, cual, id_persona=id_persona)
     contactables, excluidos = _contactables(conn, ids, mensaje["canal"])
     ya = {str(f["id_persona"]) for f in db.todas(
         conn, """select distinct id_persona from envio
@@ -553,7 +686,26 @@ def previa(conn, encuesta_id, mensaje_id, cual, entorno=None, pedir=None):
                     and id_persona = any(%s::uuid[])""",
         (mensaje_id, list(RECIBIDOS), contactables))} if contactables else set()
     avisos = []
-    if ya:
+    ya_recibio = None
+    if cual == INDIVIDUAL:
+        # R-SEG.3 — se avisa con la fecha y el estado de su último envío de
+        # este mensaje, y reenviar pide una confirmación explícita.
+        ultimo = db.una(conn, """select enviado_en, estado, error from envio
+                                  where encuesta_mensaje_id = %s and id_persona = %s
+                                    and estado = any(%s)
+                                  order by enviado_en desc, id desc limit 1""",
+                        (mensaje_id, ids[0], list(RECIBIDOS)))
+        if ultimo:
+            ya_recibio = {"enviado_en": ultimo["enviado_en"].isoformat(),
+                          "estado": ultimo["estado"],
+                          "estado_etiqueta": ESTADOS_DE_SEGUIMIENTO[
+                              seguimiento_de(ultimo["estado"])]}
+            avisos.append(
+                f"Esta persona ya recibió «{mensaje['nombre']}» el "
+                f"{ultimo['enviado_en']:%d/%m/%Y %H:%M} (UTC) y está "
+                f"«{ya_recibio['estado_etiqueta'].lower()}». Reenviarlo pide "
+                f"confirmarlo.")
+    elif ya:
         # Con «Todos» se puede querer reenviar; que sea una decisión vista.
         avisos.append(f"{len(ya)} persona(s) ya recibieron este mensaje y lo van a "
                       f"recibir de nuevo. Para no repetírselo, elegí «No enviado aún».")
@@ -567,7 +719,11 @@ def previa(conn, encuesta_id, mensaje_id, cual, entorno=None, pedir=None):
                           f"del envío puede ser rechazada.")
     motivos = _motivos_para_no_enviar(conn, encuesta, mensaje, entorno, pedir)
     if not contactables:
-        motivos.append("Nadie del público elegido puede recibir este mensaje.")
+        motivos.append(
+            "Esta persona no puede recibir este mensaje: " + "; ".join(
+                MOTIVOS_DE_EXCLUSION.get(m, m) for m, v in excluidos.items() if v) + "."
+            if cual == INDIVIDUAL and excluidos else
+            "Nadie del público elegido puede recibir este mensaje.")
     urls = None
     if mensaje["canal"] == WHATSAPP and mensaje.get("boton") != BOTON_FLOW:
         try:
@@ -580,7 +736,8 @@ def previa(conn, encuesta_id, mensaje_id, cual, entorno=None, pedir=None):
         # R-CTL.1 — las dos URL completas, una debajo de la otra.
         "urls": urls,
         "encuesta_id": encuesta_id, "mensaje": mensaje, "publico": cual,
-        "publico_etiqueta": PUBLICOS[cual],
+        "publico_etiqueta": PUBLICOS.get(cual) or PUBLICO_INDIVIDUAL_ETIQUETA,
+        "ya_recibio": ya_recibio,
         "en_el_publico": len(ids),
         "recibiran": len(contactables),
         "ya_recibieron": len(ya),
@@ -595,14 +752,21 @@ def previa(conn, encuesta_id, mensaje_id, cual, entorno=None, pedir=None):
 
 
 def lanzar(conn, encuesta_id, mensaje_id, cual, actor=None, solo_revisar=False,
-           encolador=None, entorno=None, pedir=None, tamano_lote=None):
+           encolador=None, entorno=None, pedir=None, tamano_lote=None,
+           id_persona=None, confirmar_reenvio=False):
     """`(status, cuerpo)`. Con `solo_revisar`, la vista previa —de la misma
     ruta que envía—. Sin él, encola el envío en lotes (Cloud Tasks).
 
     Un envío en curso del mismo mensaje no se lanza dos veces: el destino de
     la vía diferida es el mensaje, y el índice de la 0029 admite uno activo.
+
+    R-SEG.3 — `individual` con `id_persona` es el envío a una persona de la
+    convocatoria: el mismo camino (vista previa, reglas, `envio`, vía
+    diferida), con su propio lanzamiento marcado como individual. Si ya lo
+    recibió, enviar exige `confirmar_reenvio`.
     """
-    vista = previa(conn, encuesta_id, mensaje_id, cual, entorno, pedir)
+    vista = previa(conn, encuesta_id, mensaje_id, cual, entorno, pedir,
+                   id_persona=id_persona)
     destinatarios = vista.pop("_destinatarios")
     if solo_revisar:
         vista["envio_en_curso"] = _en_curso(conn, mensaje_id)
@@ -610,9 +774,13 @@ def lanzar(conn, encuesta_id, mensaje_id, cual, actor=None, solo_revisar=False,
     if not vista["puede_enviar"]:
         raise Conflicto("No se puede enviar este mensaje: " + " ".join(vista["motivos"]),
                         {"motivos": vista["motivos"]})
+    if cual == INDIVIDUAL and vista["ya_recibio"] and not confirmar_reenvio:
+        raise Conflicto(vista["avisos"][0], {"motivo": "ya_recibio",
+                                             "ya_recibio": vista["ya_recibio"]})
     plan = {
         "operacion": OPERACION, "encuesta_id": encuesta_id, "mensaje_id": mensaje_id,
         "canal": vista["mensaje"]["canal"], "publico": cual,
+        "individual": cual == INDIVIDUAL,
         "lanzado_por": getattr(actor, "email", None) or getattr(actor, "uid", None),
     }
     salida = diferida.encolar(
@@ -669,8 +837,9 @@ def correo_de(mensaje, encuesta, persona):
 
 def _enviar_uno(conn, mensaje, encuesta, persona, entorno=None, pedir=None,
                 enviador_correo=None):
-    """`(estado, id_meta, error)` de un envío. No levanta por un fallo de la
-    persona: se registra como fallido y el envío sigue."""
+    """`(estado, id_meta, error, codigo)` de un envío. No levanta por un fallo
+    de la persona: se registra como fallido y el envío sigue. `codigo` es el
+    de Meta (R-SEG.2), cuando lo hay."""
     if mensaje["canal"] == WHATSAPP and mensaje.get("boton") == BOTON_FLOW:
         # D87 — el Flow, como en R4.5: el `id_persona` es el `flow_token`, lo
         # que vuelve con las respuestas y hace que la ingesta mapee directo.
@@ -682,11 +851,12 @@ def _enviar_uno(conn, mensaje, encuesta, persona, entorno=None, pedir=None,
                 textos=_textos(mensaje, encuesta, persona),
                 indice=mensaje.get("_indice_boton", 0),
                 entorno=entorno, pedir=pedir)
-            return ACEPTADO, resultado.get("message_id"), None
+            return ACEPTADO, resultado.get("message_id"), None, None
         except whatsapp.SinConfigurar:
             raise
         except Exception as error:  # noqa: BLE001 — se registra, no se propaga
-            return FALLIDO, None, (getattr(error, "mensaje", None) or str(error))[:500]
+            return (FALLIDO, None, (getattr(error, "mensaje", None) or str(error))[:500],
+                    codigo_de_meta(error))
     if mensaje["canal"] == WHATSAPP:
         try:
             resultado = whatsapp.enviar_plantilla(
@@ -697,11 +867,12 @@ def _enviar_uno(conn, mensaje, encuesta, persona, entorno=None, pedir=None,
                 boton_url=({"dinamico": True, "indice": mensaje.get("_indice_boton", 0)}
                            if mensaje["url_boton"] else None),
                 entorno=entorno, pedir=pedir)
-            return ACEPTADO, resultado.get("message_id"), None
+            return ACEPTADO, resultado.get("message_id"), None, None
         except whatsapp.SinConfigurar:
             raise
         except Exception as error:  # noqa: BLE001 — se registra, no se propaga
-            return FALLIDO, None, (getattr(error, "mensaje", None) or str(error))[:500]
+            return (FALLIDO, None, (getattr(error, "mensaje", None) or str(error))[:500],
+                    codigo_de_meta(error))
 
     from . import correo, verificacion_contacto as vc
 
@@ -711,11 +882,11 @@ def _enviar_uno(conn, mensaje, encuesta, persona, entorno=None, pedir=None,
         vc.enviar_y_registrar(conn, enviador, vc.EMAIL, persona["email"].strip(),
                               persona["id_persona"], correo.MENSAJE_ENCUESTA,
                               asunto=asunto, cuerpo=cuerpo)
-        return ACEPTADO, None, None
+        return ACEPTADO, None, None, None
     except Exception as error:  # noqa: BLE001 — se registra, no se propaga
         # El motivo técnico queda en `envio_correo` (Cumplimiento → Contacto).
         return FALLIDO, None, (getattr(error, "mensaje", None) or str(error)
-                               or "fallido")[:500]
+                               or "fallido")[:500], None
 
 
 def procesar_lote(conn, plan, filas, trabajo_id=None, entorno=None, pedir=None,
@@ -767,20 +938,23 @@ def procesar_lote(conn, plan, filas, trabajo_id=None, entorno=None, pedir=None,
         if id_persona in ya_en_este:
             salteados += 1
             continue
-        estado, id_meta, error = _enviar_uno(conn, mensaje, encuesta, personas[id_persona],
-                                             entorno, pedir, enviador_correo)
-        db.ejecutar(
+        estado, id_meta, error, codigo = _enviar_uno(
+            conn, mensaje, encuesta, personas[id_persona], entorno, pedir, enviador_correo)
+        envio = db.una(
             conn,
             """insert into envio (encuesta_mensaje_id, id_persona, canal, trabajo_id,
-                                  lanzado_por, estado, id_mensaje_meta, error)
-               values (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                                  lanzado_por, estado, id_mensaje_meta, error, error_codigo)
+               values (%s, %s, %s, %s, %s, %s, %s, %s, %s) returning id""",
             (mensaje["id"], id_persona, mensaje["canal"], trabajo_id,
-             plan.get("lanzado_por"), estado, id_meta, error))
+             plan.get("lanzado_por"), estado, id_meta, error, codigo))
         if estado == ACEPTADO:
             enviados += 1
             _convocar_con_el_primero(conn, encuesta["id"], id_persona, mensaje["id"])
         else:
             fallidos += 1
+            if mensaje["canal"] == WHATSAPP:
+                marcar_sin_whatsapp(conn, id_persona, codigo, envio["id"],
+                                    celular=personas[id_persona].get("celular"))
         conn.commit()
     return {"enviados": enviados, "fallidos": fallidos, "salteados": salteados,
             "excluidos_al_enviar": sum(len(v) for v in excluidos.values()),
@@ -828,7 +1002,7 @@ def envios_por_persona(conn, encuesta_id, ids_persona=None):
     for f in db.todas(
             conn,
             """select e.id_persona, e.encuesta_mensaje_id, m.nombre as mensaje, e.canal,
-                      e.enviado_en, e.estado, e.error
+                      e.enviado_en, e.actualizado_en, e.estado, e.error, e.error_codigo
                  from envio e join encuesta_mensaje m on m.id = e.encuesta_mensaje_id
                 where m.encuesta_id = %s
                   and (%s::uuid[] is null or e.id_persona = any(%s::uuid[]))
@@ -837,7 +1011,475 @@ def envios_por_persona(conn, encuesta_id, ids_persona=None):
         salida.setdefault(str(f["id_persona"]), []).append({
             "mensaje_id": f["encuesta_mensaje_id"],
             "mensaje": f["mensaje"], "canal": f["canal"],
-            "enviado_en": f["enviado_en"].isoformat(), "estado": f["estado"],
-            "error": f["error"]})
+            "enviado_en": f["enviado_en"].isoformat(),
+            "actualizado_en": f["actualizado_en"].isoformat(), "estado": f["estado"],
+            "error": f["error"], "error_codigo": f["error_codigo"]})
+    return salida
+
+
+def estado_de_mensaje(envios, mensaje_id):
+    """R-SEG.1 — el estado de seguimiento de una persona con un mensaje: su
+    **último** envío de ese mensaje (`envios` viene en orden de envío). Si
+    falló, con el motivo en palabras."""
+    propios = [e for e in envios if e["mensaje_id"] == mensaje_id]
+    if not propios:
+        return {"estado": NO_ENVIADO_AUN,
+                "etiqueta": ESTADOS_DE_SEGUIMIENTO[NO_ENVIADO_AUN]}
+    ultimo = propios[-1]
+    estado = seguimiento_de(ultimo["estado"])
+    salida = {"estado": estado, "etiqueta": ESTADOS_DE_SEGUIMIENTO[estado],
+              "enviado_en": ultimo["enviado_en"], "actualizado_en": ultimo["actualizado_en"],
+              "envios": len(propios)}
+    if estado == FALLIDO:
+        clave, etiqueta = motivo_de(ultimo.get("error_codigo"), ultimo.get("error"))
+        salida.update(motivo=clave, motivo_etiqueta=etiqueta, error=ultimo.get("error"))
+    return salida
+
+
+def condicion_de_estados(estados):
+    """R-SEG.1 — el fragmento SQL que filtra la participación (`pa`) por el
+    estado del **último** envío del mensaje `%(mensaje)s`. Usa los parámetros
+    `%(estados_envio)s` (los de `envio`) y `%(incluye_no_enviado)s`."""
+    return """(case when (select e.estado from envio e
+                           where e.encuesta_mensaje_id = %(mensaje)s
+                             and e.id_persona = pa.id_persona
+                           order by e.enviado_en desc, e.id desc limit 1) is null
+                   then %(incluye_no_enviado)s
+                   else (select e.estado from envio e
+                          where e.encuesta_mensaje_id = %(mensaje)s
+                            and e.id_persona = pa.id_persona
+                          order by e.enviado_en desc, e.id desc limit 1)
+                        = any(%(estados_envio)s)
+              end)"""
+
+
+def parametros_de_estados(estados):
+    return {"estados_envio": [ESTADO_DE_SEGUIMIENTO[e] for e in estados
+                              if e in ESTADO_DE_SEGUIMIENTO],
+            "incluye_no_enviado": NO_ENVIADO_AUN in estados}
+
+
+def conteos_por_estado(conn, mensaje_ids):
+    """`{mensaje_id: {estado_de_seguimiento: personas}}` por el último envío
+    de cada persona (P1: los contadores que llevan a la convocatoria
+    filtrada). Sin «no enviado»: eso depende de la audiencia."""
+    if not mensaje_ids:
+        return {}
+    salida = {}
+    for f in db.todas(
+            conn,
+            """select encuesta_mensaje_id, estado, count(*)::int as n
+                 from (select distinct on (encuesta_mensaje_id, id_persona)
+                              encuesta_mensaje_id, id_persona, estado
+                         from envio where encuesta_mensaje_id = any(%s)
+                        order by encuesta_mensaje_id, id_persona, enviado_en desc, id desc) u
+                group by 1, 2""", (list(mensaje_ids),)):
+        salida.setdefault(f["encuesta_mensaje_id"], {})[seguimiento_de(f["estado"])] = f["n"]
+    return salida
+
+
+# ════════════════════════════════════════════════════════════════════
+#  P1 (D104) · Números sin WhatsApp
+# ════════════════════════════════════════════════════════════════════
+
+def _e164(celular):
+    return preferencias.normalizar_celular(celular) if celular else None
+
+
+def marcar_sin_whatsapp(conn, id_persona, codigo, envio_id=None, celular=None):
+    """Si Meta dijo que el número no tiene WhatsApp, lo marca para esa
+    persona. La marca es del **número**: si la persona lo cambia, deja de
+    excluirla. Sin código 131026 no hace nada."""
+    if str(codigo or "") != SIN_WHATSAPP:
+        return 0
+    if celular is None:
+        fila = db.una(conn, "select celular from persona where id_persona = %s",
+                      (str(id_persona),))
+        celular = fila["celular"] if fila else None
+    numero = _e164(celular)
+    if not numero:
+        return 0
+    return db.ejecutar(
+        conn,
+        """insert into celular_sin_whatsapp (id_persona, celular, error_codigo, envio_id)
+           values (%s, %s, %s, %s)
+           on conflict (id_persona, celular) do update
+                 set detectado_en = now(), envio_id = excluded.envio_id""",
+        (str(id_persona), numero, str(codigo), envio_id))
+
+
+def desmarcar_sin_whatsapp(conn, id_persona):
+    """Una entrega posterior desmiente la marca: se borra."""
+    return db.ejecutar(conn, "delete from celular_sin_whatsapp where id_persona = %s",
+                       (str(id_persona),))
+
+
+def numeros_sin_whatsapp(conn, ids_persona):
+    """Los `id_persona` cuyo celular **actual** está marcado sin WhatsApp."""
+    if not ids_persona:
+        return set()
+    salida = set()
+    for f in db.todas(
+            conn,
+            """select s.id_persona, s.celular as marcado, p.celular
+                 from celular_sin_whatsapp s join persona p on p.id_persona = s.id_persona
+                where s.id_persona = any(%s::uuid[])""", (list(ids_persona),)):
+        if _e164(f["celular"]) == f["marcado"]:
+            salida.add(str(f["id_persona"]))
+    return salida
+
+
+def sin_whatsapp_de(conn, id_persona):
+    """Para la ficha: si el número actual de la persona está marcado, desde
+    cuándo. Sin el número: la ficha es seudónima."""
+    for f in db.todas(
+            conn,
+            """select s.celular as marcado, s.detectado_en, s.error_codigo, p.celular
+                 from celular_sin_whatsapp s join persona p on p.id_persona = s.id_persona
+                where s.id_persona = %s order by s.detectado_en desc""", (str(id_persona),)):
+        if _e164(f["celular"]) == f["marcado"]:
+            return {"detectado_en": f["detectado_en"].isoformat(),
+                    "motivo": MOTIVOS_DE_META.get(f["error_codigo"] or SIN_WHATSAPP)}
+    return None
+
+
+# ════════════════════════════════════════════════════════════════════
+#  R-SEG.2 (D104) · La vista por envío
+# ════════════════════════════════════════════════════════════════════
+
+# Los envíos de antes de que cada uno guardara su lanzamiento (los que migró
+# la 0036 desde la sección vieja de Flow) se muestran juntos.
+SIN_LANZAMIENTO = "anteriores"
+POR_PAGINA_DESTINATARIOS = 50
+
+
+def enmascarar_celular(celular):
+    """`+59899123456` → `+598 •••• 456`. Lo ven así quienes no ven los datos
+    de contacto en la ficha."""
+    numero = _e164(celular) or (celular or "").strip()
+    if not numero:
+        return None
+    if len(numero) <= 7:
+        return "•" * len(numero)
+    return f"{numero[:4]} •••• {numero[-3:]}"
+
+
+def _contadores(filas):
+    salida = {e: 0 for e in (ENVIADO, ENTREGADO, LEIDO, FALLIDO)}
+    for f in filas:
+        salida[seguimiento_de(f["estado"])] = salida.get(seguimiento_de(f["estado"]), 0) + f["n"]
+    return salida
+
+
+def lanzamientos(conn, encuesta_id, mensaje_id):
+    """Cada lanzamiento de un mensaje (un trabajo de la vía diferida): cuándo,
+    quién, a qué público, cuántos destinatarios y cuántos en cada estado. El
+    más nuevo primero."""
+    obtener(conn, encuesta_id, mensaje_id)
+    trabajos = db.todas(
+        conn,
+        """select id, creado_en, estado, filas_total, plan
+             from ingesta_trabajo
+            where destino_tipo = %s and destino_id = %s
+            order by creado_en desc, id desc""", (DESTINO, mensaje_id))
+    conteos = {}
+    for f in db.todas(
+            conn,
+            """select trabajo_id, estado, count(*)::int as n from envio
+                where encuesta_mensaje_id = %s group by 1, 2""", (mensaje_id,)):
+        conteos.setdefault(f["trabajo_id"], []).append(f)
+    salida = []
+    for t in trabajos:
+        plan = t["plan"] or {}
+        filas = conteos.get(t["id"], [])
+        publico_ = plan.get("publico")
+        salida.append({
+            "trabajo_id": t["id"], "creado_en": t["creado_en"].isoformat(),
+            "estado": t["estado"], "lanzado_por": plan.get("lanzado_por"),
+            "publico": publico_,
+            "publico_etiqueta": PUBLICOS.get(publico_) or (
+                PUBLICO_INDIVIDUAL_ETIQUETA if publico_ == INDIVIDUAL else publico_),
+            "individual": bool(plan.get("individual")) or publico_ == INDIVIDUAL,
+            "destinatarios": t["filas_total"],
+            "registrados": sum(f["n"] for f in filas),
+            "por_estado": _contadores(filas),
+        })
+    if None in conteos:
+        filas = conteos[None]
+        salida.append({
+            "trabajo_id": SIN_LANZAMIENTO, "creado_en": None, "estado": "terminada",
+            "lanzado_por": None, "publico": None,
+            "publico_etiqueta": "Envíos anteriores al registro por lanzamiento",
+            "individual": False, "destinatarios": sum(f["n"] for f in filas),
+            "registrados": sum(f["n"] for f in filas), "por_estado": _contadores(filas)})
+    return salida
+
+
+def _trabajo_del_mensaje(conn, mensaje_id, trabajo_id):
+    if str(trabajo_id) == SIN_LANZAMIENTO:
+        return None
+    try:
+        trabajo_id = int(trabajo_id)
+    except (TypeError, ValueError):
+        raise DatosInvalidos(f"Lanzamiento inválido: {trabajo_id!r}.") from None
+    if not db.una(conn, """select 1 as hay from ingesta_trabajo
+                            where id = %s and destino_tipo = %s and destino_id = %s""",
+                  (trabajo_id, DESTINO, mensaje_id)):
+        raise NoEncontrado(f"El lanzamiento {trabajo_id} no es de ese mensaje.")
+    return trabajo_id
+
+
+def _filas_de_destinatarios(conn, mensaje_id, trabajo_id, estados=None, buscar=None):
+    donde = ["e.encuesta_mensaje_id = %(mensaje)s",
+             "e.trabajo_id is null" if trabajo_id is None else "e.trabajo_id = %(trabajo)s"]
+    if estados:
+        donde.append("e.estado = any(%(estados)s)")
+    filas = db.todas(
+        conn,
+        f"""select e.id, e.id_persona, e.estado, e.enviado_en, e.actualizado_en, e.error,
+                   e.error_codigo, e.canal, p.nombre, p.celular, p.email
+              from envio e join persona p on p.id_persona = e.id_persona
+             where {' and '.join(donde)}
+             order by p.nombre nulls last, e.id""",
+        {"mensaje": mensaje_id, "trabajo": trabajo_id,
+         "estados": [ESTADO_DE_SEGUIMIENTO[e] for e in estados or []
+                     if e in ESTADO_DE_SEGUIMIENTO]})
+    texto = (buscar or "").strip().lower()
+    if texto:
+        digitos = "".join(c for c in texto if c.isdigit())
+        filas = [f for f in filas
+                 if texto in (f["nombre"] or "").lower()
+                 or (digitos and len(digitos) >= 3
+                     and digitos in "".join(c for c in (f["celular"] or "") if c.isdigit()))]
+    return filas
+
+
+def _destinatario(f, celular_completo):
+    estado = seguimiento_de(f["estado"])
+    clave, etiqueta = (motivo_de(f["error_codigo"], f["error"]) if estado == FALLIDO
+                       else (None, None))
+    celular = ((_e164(f["celular"]) or f["celular"]) if celular_completo
+               else enmascarar_celular(f["celular"]))
+    correo = f["email"] if celular_completo else _enmascarar_correo(f["email"])
+    return {
+        "id_persona": str(f["id_persona"]), "nombre": f["nombre"],
+        # Por donde salió: el celular en WhatsApp, el correo en un correo.
+        "contacto": correo if f["canal"] == CORREO else celular,
+        "celular": celular,
+        "estado": estado, "estado_etiqueta": ESTADOS_DE_SEGUIMIENTO[estado],
+        "enviado_en": f["enviado_en"].isoformat(),
+        "actualizado_en": f["actualizado_en"].isoformat(),
+        "error": f["error"] if estado == FALLIDO else None,
+        "motivo": clave, "motivo_etiqueta": etiqueta,
+    }
+
+
+def _enmascarar_correo(correo):
+    if not correo or "@" not in correo:
+        return None
+    usuario, dominio = correo.split("@", 1)
+    return f"{usuario[:1]}•••@{dominio}"
+
+
+def destinatarios(conn, encuesta_id, mensaje_id, trabajo_id, estados=None, buscar=None,
+                  pagina=1, por_pagina=None, celular_completo=False):
+    """Los destinatarios de un lanzamiento: nombre, celular, estado, último
+    cambio y, si falló, el motivo. Los fallidos se agrupan por motivo, con los
+    códigos de Meta en palabras. El celular completo lo ve quien ve los datos
+    de contacto en la ficha (`celular_completo`); el resto, enmascarado."""
+    mensaje = obtener(conn, encuesta_id, mensaje_id)
+    trabajo = _trabajo_del_mensaje(conn, mensaje_id, trabajo_id)
+    estados = normalizar_estados(estados)
+    if NO_ENVIADO_AUN in estados:
+        raise DatosInvalidos("En un lanzamiento todos tienen un envío: «no enviado» "
+                             "se filtra desde la convocatoria.")
+    todas = _filas_de_destinatarios(conn, mensaje_id, trabajo)
+    filas = _filas_de_destinatarios(conn, mensaje_id, trabajo, estados, buscar)
+    por_pagina = max(1, min(int(por_pagina or POR_PAGINA_DESTINATARIOS), 200))
+    pagina = max(1, int(pagina or 1))
+    grupos = {}
+    for f in todas:
+        if f["estado"] == FALLIDO:
+            clave, etiqueta = motivo_de(f["error_codigo"], f["error"])
+            grupo = grupos.setdefault(clave, {"motivo": clave, "etiqueta": etiqueta,
+                                              "personas": 0})
+            grupo["personas"] += 1
+    total = len(filas)
+    return {
+        "mensaje": {"id": mensaje["id"], "nombre": mensaje["nombre"],
+                    "canal": mensaje["canal"]},
+        "trabajo_id": trabajo if trabajo is not None else SIN_LANZAMIENTO,
+        "items": [_destinatario(f, celular_completo)
+                  for f in filas[(pagina - 1) * por_pagina: pagina * por_pagina]],
+        "total": total, "pagina": pagina, "por_pagina": por_pagina,
+        "paginas": max(1, -(-total // por_pagina)),
+        "por_estado": _contadores([{"estado": f["estado"], "n": 1} for f in todas]),
+        "fallidos_por_motivo": sorted(grupos.values(), key=lambda g: -g["personas"]),
+        "celular_completo": celular_completo,
+        "estados": ESTADOS_DE_SEGUIMIENTO,
+    }
+
+
+def exportar_destinatarios(conn, encuesta_id, mensaje_id, trabajo_id, estados=None,
+                           buscar=None, celular_completo=False, actor=None):
+    """El CSV de los destinatarios de un lanzamiento, con el filtro que se ve.
+    Lleva celulares (completos o enmascarados): cada exportación queda en
+    `envio_exportacion`."""
+    mensaje = obtener(conn, encuesta_id, mensaje_id)
+    trabajo = _trabajo_del_mensaje(conn, mensaje_id, trabajo_id)
+    estados = normalizar_estados(estados)
+    filas = [_destinatario(f, celular_completo) for f in _filas_de_destinatarios(
+        conn, mensaje_id, trabajo, estados, buscar)]
+    salida = io.StringIO()
+    escritor = csv.writer(salida)
+    escritor.writerow(["id_persona", "nombre", "contacto", "estado", "enviado_en",
+                       "ultimo_cambio", "motivo", "error"])
+    for f in filas:
+        escritor.writerow([f["id_persona"], f["nombre"] or "", f["contacto"] or "",
+                           f["estado_etiqueta"], f["enviado_en"], f["actualizado_en"],
+                           f["motivo_etiqueta"] or "", f["error"] or ""])
+    db.ejecutar(
+        conn,
+        """insert into envio_exportacion (actor_uid, actor_email, encuesta_mensaje_id,
+                                          trabajo_id, filtro, filas, celular_completo)
+           values (%s, %s, %s, %s, %s::jsonb, %s, %s)""",
+        (getattr(actor, "uid", None), getattr(actor, "email", None), mensaje_id, trabajo,
+         json.dumps({"estados": estados, "buscar": buscar or None}), len(filas),
+         bool(celular_completo)))
+    return {"csv": salida.getvalue(), "filas": len(filas),
+            "nombre": f"envio_{mensaje['id']}_{trabajo or SIN_LANZAMIENTO}_"
+                      f"{datetime.now(timezone.utc):%Y%m%d}.csv"}
+
+
+# ════════════════════════════════════════════════════════════════════
+#  R-SEG.4 (D105) · Envíos de prueba
+# ════════════════════════════════════════════════════════════════════
+
+# Lo que va en el botón de una prueba: nunca el `id_persona` de un panelista.
+# Si el botón llevara un id real, una respuesta de prueba se ingestaría como
+# si fuera de esa persona.
+VALOR_DE_PRUEBA = "prueba"
+PRUEBAS_POR_DIA = 10
+ZONA_HORARIA = "America/Montevideo"
+
+
+def pruebas_por_dia(entorno=None):
+    entorno = os.environ if entorno is None else entorno
+    try:
+        return max(1, int(entorno.get("MENSAJE_PRUEBAS_POR_DIA") or PRUEBAS_POR_DIA))
+    except (TypeError, ValueError):
+        return PRUEBAS_POR_DIA
+
+
+def _pruebas_de_hoy(conn, mensaje_id):
+    return db.una(
+        conn,
+        """select count(*)::int as n from envio_prueba
+            where encuesta_mensaje_id = %s
+              and enviado_en >= (date_trunc('day', now() at time zone %s) at time zone %s)""",
+        (mensaje_id, ZONA_HORARIA, ZONA_HORARIA))["n"]
+
+
+def _serializar_prueba(f):
+    return {"id": f["id"], "celular": f["celular"], "nombre": f["nombre"],
+            "actor": f["actor_email"] or f["actor_uid"],
+            "enviado_en": f["enviado_en"].isoformat(),
+            "actualizado_en": f["actualizado_en"].isoformat(),
+            "estado": f["estado"],
+            "estado_etiqueta": ESTADOS_DE_SEGUIMIENTO[seguimiento_de(f["estado"])],
+            "error": f["error"],
+            "motivo_etiqueta": motivo_de(f["error_codigo"], f["error"])[1]
+            if f["estado"] == FALLIDO else None}
+
+
+def pruebas(conn, encuesta_id, mensaje_id, entorno=None):
+    """Los envíos de prueba de un mensaje (los últimos 20) y cuántos quedan
+    hoy."""
+    obtener(conn, encuesta_id, mensaje_id)
+    tope = pruebas_por_dia(entorno)
+    return {"items": [_serializar_prueba(f) for f in db.todas(
+                conn, """select * from envio_prueba where encuesta_mensaje_id = %s
+                          order by enviado_en desc, id desc limit 20""", (mensaje_id,))],
+            "tope_diario": tope,
+            "restantes_hoy": max(0, tope - _pruebas_de_hoy(conn, mensaje_id))}
+
+
+def enviar_prueba(conn, encuesta_id, mensaje_id, celular, nombre=None, actor=None,
+                  entorno=None, pedir=None):
+    """Manda el mensaje a un número de prueba.
+
+    No crea persona, participación ni convocatoria; el botón lleva
+    `VALOR_DE_PRUEBA`, nunca un `id_persona`; no cuenta en los contadores ni
+    en los públicos (queda en `envio_prueba`, no en `envio`). Tiene un tope
+    por mensaje y por día, para que no sea un envío masivo encubierto.
+
+    Es la excepción deliberada a «no se mandan mensajes dentro de la
+    request»: es **un** mensaje, a un número que no es de nadie del panel, y
+    lo que quien prueba quiere ver es si Meta lo aceptó. Un fallo de Meta no
+    levanta: queda registrado como fallido, con su motivo.
+    """
+    encuesta = encuestas.obtener(conn, encuesta_id)
+    mensaje = obtener(conn, encuesta_id, mensaje_id)
+    if mensaje["canal"] != WHATSAPP:
+        raise DatosInvalidos("El envío de prueba es para mensajes de WhatsApp.",
+                             {"motivo": "canal"})
+    numero = _e164(celular)
+    if not numero:
+        raise DatosInvalidos("El número de prueba no es un celular válido.",
+                             {"campo": "celular"})
+    nombre = (nombre or "").strip()[:60] or None
+    # El tope se cuenta con el mensaje bloqueado: dos pruebas a la vez no lo
+    # pasan de largo.
+    db.una(conn, "select id from encuesta_mensaje where id = %s for update", (mensaje_id,))
+    tope = pruebas_por_dia(entorno)
+    if _pruebas_de_hoy(conn, mensaje_id) >= tope:
+        conn.rollback()
+        raise Conflicto(f"Ya se mandaron {tope} pruebas de «{mensaje['nombre']}» hoy, que "
+                        f"es el tope diario: la prueba no es un envío.",
+                        {"motivo": "tope_de_pruebas", "tope_diario": tope})
+    plantilla = _plantilla_aprobada(mensaje["plantilla"], mensaje["plantilla_idioma"],
+                                    entorno=entorno, pedir=pedir)
+    encabezado = encabezado_no_soportado(plantilla)
+    if encabezado:
+        raise DatosInvalidos(encabezado, {"motivo": "encabezado_no_soportado"})
+    avisos = [m for m in motivos_de_la_plantilla(mensaje, encuesta, plantilla)
+              if m != encabezado]
+    persona = {"id_persona": VALOR_DE_PRUEBA, "nombre": nombre}
+    textos = _textos(mensaje, encuesta, persona)
+    estado, id_meta, error, codigo = ACEPTADO, None, None, None
+    try:
+        if mensaje.get("boton") == BOTON_FLOW:
+            _exigir_flow_publicado(plantilla, entorno=entorno, pedir=pedir)
+            resultado = whatsapp.enviar_flow(
+                numero, mensaje["plantilla"], mensaje["plantilla_idioma"],
+                flow_token=VALOR_DE_PRUEBA, textos=textos,
+                indice=_indice_del_boton_de_flow(plantilla), entorno=entorno, pedir=pedir)
+        else:
+            resultado = whatsapp.enviar_plantilla(
+                numero, mensaje["plantilla"], mensaje["plantilla_idioma"], textos=textos,
+                id_persona=VALOR_DE_PRUEBA,
+                boton_url=({"dinamico": True,
+                            "indice": (plantilla.get("boton_url") or {}).get("indice", 0)}
+                           if mensaje["url_boton"] else None),
+                entorno=entorno, pedir=pedir)
+        id_meta = resultado.get("message_id")
+    except (whatsapp.SinConfigurar, DatosInvalidos):
+        raise
+    except Exception as falla:  # noqa: BLE001 — se registra, no se propaga
+        estado, error = FALLIDO, (getattr(falla, "mensaje", None) or str(falla))[:500]
+        codigo = codigo_de_meta(falla)
+    fila = db.una(
+        conn,
+        """insert into envio_prueba (encuesta_mensaje_id, celular, nombre, actor_uid,
+                                     actor_email, estado, id_mensaje_meta, error, error_codigo)
+           values (%s, %s, %s, %s, %s, %s, %s, %s, %s) returning *""",
+        (mensaje_id, numero, nombre, getattr(actor, "uid", None),
+         getattr(actor, "email", None), estado, id_meta, error, codigo))
+    conn.commit()
+    print(f"[mensajes] prueba encuesta={encuesta_id} mensaje={mensaje_id} "
+          f"estado={estado} codigo={codigo or '-'}", flush=True)
+    salida = _serializar_prueba(fila)
+    salida["avisos"] = avisos
+    salida["restantes_hoy"] = max(0, tope - _pruebas_de_hoy(conn, mensaje_id))
     return salida
 
