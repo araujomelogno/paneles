@@ -342,10 +342,26 @@ def procesaringesta(req: https_fn.CallableRequest) -> dict:
                 ctx.boveda, int(trabajo_id), int(indice),
                 encolador=alchemer_catalogo.crear_encolador())
 
+    # D101 · R-ENV.2 — el número de reintento lo pone Cloud Tasks en un
+    # encabezado. En el último, un fallo transitorio cierra el lote como
+    # fallido en lugar de dejar el trabajo activo para siempre.
+    reintento = _reintento_de(req)
     with contexto.abrir(cfg, perfil="tarea") as ctx:
         return diferida.procesar_lote(
             ctx.boveda, ctx.semantica, int(trabajo_id), int(indice),
-            proveedor=ctx.embeddings)
+            proveedor=ctx.embeddings, reintento=reintento,
+            ultimo_intento=reintento >= TAREAS_REINTENTOS - 1)
+
+
+def _reintento_de(req):
+    """`X-CloudTasks-TaskRetryCount`: 0 la primera vez. Sin encabezado (el
+    emulador, una prueba) cuenta como primera."""
+    crudo = getattr(req, "raw_request", None)
+    encabezados = getattr(crudo, "headers", None) or {}
+    try:
+        return int(encabezados.get("X-CloudTasks-TaskRetryCount") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 # ════════════════════════════════════════════════════════════════════

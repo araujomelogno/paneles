@@ -1781,6 +1781,38 @@ def reanudar_ingesta(ctx, actor, params, cuerpo, consulta):
                                   encolador=ctx.encolador)
 
 
+def _exigir_permiso_del_trabajo(ctx, actor, trabajo_id):
+    """Intervenir un envío es de quien envía (`enviar_mensajes`); una
+    ingesta, de quien ingesta. La ruta exige `ingestar`; esto agrega el
+    permiso del envío cuando el trabajo es uno."""
+    from . import mensajes
+
+    fila = db.una(ctx.boveda, "select plan->>'operacion' as operacion from ingesta_trabajo "
+                              " where id = %s", (trabajo_id,))
+    if fila and fila["operacion"] == mensajes.OPERACION:
+        actor.exigir("enviar_mensajes")
+
+
+@ruta("POST", "/ingestas/<trabajo_id>/trabado/reanudar", "ingestar", requisito="R-ENV.2")
+def reanudar_trabado(ctx, actor, params, cuerpo, consulta):
+    """D101 · R-ENV.2 — un trabajo sin progreso: vuelve a encolar los lotes
+    que faltan. Un envío no le repite el mensaje a quien ya tiene registro.
+    Queda registrado quién y cuándo."""
+    trabajo_id = _entero(params["trabajo_id"])
+    _exigir_permiso_del_trabajo(ctx, actor, trabajo_id)
+    return 200, diferida.reanudar_trabado(ctx.boveda, trabajo_id, actor=actor,
+                                          encolador=ctx.encolador)
+
+
+@ruta("POST", "/ingestas/<trabajo_id>/trabado/cerrar", "ingestar", requisito="R-ENV.2")
+def cerrar_trabado(ctx, actor, params, cuerpo, consulta):
+    """D101 · R-ENV.2 — un trabajo sin progreso: los lotes que faltan quedan
+    fallidos y el trabajo, cerrado con errores. Queda registrado."""
+    trabajo_id = _entero(params["trabajo_id"])
+    _exigir_permiso_del_trabajo(ctx, actor, trabajo_id)
+    return 200, diferida.cerrar_trabado(ctx.boveda, trabajo_id, actor=actor)
+
+
 @ruta("GET", "/diagnostico/esquema", "leer")
 def diagnostico_esquema(ctx, actor, params, cuerpo, consulta):
     """Qué migraciones están aplicadas en cada store y cuáles faltan.

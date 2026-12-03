@@ -208,6 +208,10 @@ export const ingestas = {
      quedan cancelados) y reanudarla (vuelve a encolar los cancelados). */
   detener: (trabajoId) => POST(`/ingestas/${trabajoId}/detener`, {}),
   reanudar: (trabajoId) => POST(`/ingestas/${trabajoId}/reanudar`, {}),
+  /* D101 · R-ENV.2 — un trabajo sin progreso: reanudar lo que falta o
+     cerrarlo. Queda registrado quién y cuándo. */
+  reanudarTrabado: (trabajoId) => POST(`/ingestas/${trabajoId}/trabado/reanudar`, {}),
+  cerrarTrabado: (trabajoId) => POST(`/ingestas/${trabajoId}/trabado/cerrar`, {}),
 };
 
 export const revisiones = {
