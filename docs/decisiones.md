@@ -6141,3 +6141,53 @@ lotes paralelos— agotaron las conexiones.
 `web/public/js/demo.js`.
 Pruebas: `functions/tests/test_pedido_agregar_audiencia.py`,
 `functions/tests/test_pantallas_agregar_audiencia.py`.
+
+## D101 · Un envío no queda trabado para siempre, y la vista previa no da 500
+
+`specs/PEDIDO_envios_trabados.md`. El 02/12, durante el agotamiento de
+conexiones de D100, el envío del mensaje 12 (trabajo 40, 390 destinatarios)
+quedó «procesando»: sus lotes no pudieron ni conectarse, Cloud Tasks agotó los
+reintentos y nadie cerró el trabajo. Con un trabajo activo, el índice de la
+`0029` bloquea ese mensaje para siempre. Y al abrir «Enviar» la vista previa
+respondía 500. Se resolvió a mano por SQL, sin registro.
+
+- **R-ENV.1 — el 500.** `diferida.trabajo_activo` devuelve el id como
+  `trabajo_id` y `mensajes._en_curso` lo leía con la clave `id`: fallaba justo
+  cuando había un envío en curso. Ahora lee `trabajo_id` y devuelve además el
+  estado y si está trabado. Era el único lector con ese error; una prueba
+  recorre el código para que no vuelva.
+- **R-ENV.2 — el último intento cierra.** La tarea lee su número de reintento
+  (`X-CloudTasks-TaskRetryCount`). En el último, un fallo transitorio ya no se
+  propaga: el lote queda `fallido` («agotó los reintentos automáticos») y el
+  trabajo se cierra «terminada con errores» o «fallida». Y un reintento
+  **retoma** un lote que quedó `procesando` (la función murió a mitad): antes
+  `_tomar_lote` no lo tomaba y quedaba así para siempre. Una entrega duplicada
+  (reintento 0) sigue sin tocarlo.
+- **Trabado, cuando ni eso alcanzó** (el caso del trabajo 40: las tareas no
+  llegaron ni a la base). Un trabajo activo sin ningún movimiento —un lote que
+  empieza, termina o falla, o una intervención— por más de
+  `TRABAJO_TRABADO_MINUTOS` (35, un poco más que el tiempo máximo de una tarea,
+  para no confundir un lote que trabaja con uno trabado) es **trabado**. Se
+  calcula al leer (`diferida.trabado`), en `GET /ingestas/<id>` y en la vista
+  previa del envío: no hay un proceso que lo marque y que pueda faltar.
+- **Dos salidas, registradas** (`ingesta_intervencion`, `boveda/0041`: quién,
+  cuándo, qué trabajo, qué lotes, en qué estado estaba):
+  - **Reanudar** vuelve a encolar los lotes pendientes y los que quedaron a
+    mitad. Un envío **no le repite el mensaje a nadie**: cada lote saltea a
+    quien ya tiene fila en `envio` para ese trabajo (D85), y el reanudado usa el
+    mismo trabajo.
+  - **Cerrar** deja esos lotes `fallido` (reintentables) y el trabajo cerrado
+    con errores; el mensaje queda libre y «No enviado aún» incluye a quien no
+    recibió.
+  Solo sobre un trabajo trabado (si no, 409 `no_trabado`). Intervenir un envío
+  exige `enviar_mensajes`; una ingesta, `ingestar`.
+- **En la pantalla**: la vista previa dice desde cuándo no avanza, con
+  «Reanudar lo que falta» y «Cerrarlo» (con confirmación); el seguimiento de un
+  envío o de una ingesta deja de esperar cuando se traba y ofrece lo mismo.
+
+**Dónde vive.** `db/boveda/0041_trabajos_trabados.sql`,
+`functions/panel_api/diferida.py`, `functions/panel_api/mensajes.py`,
+`functions/panel_api/ruteo.py`, `functions/main.py`, `web/public/js/api.js`,
+`web/public/js/paginas/encuestas.js`, `web/public/js/demo.js`. Pruebas:
+`functions/tests/test_pedido_envios_trabados.py`,
+`functions/tests/test_pantallas_envios_trabados.py`.

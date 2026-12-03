@@ -244,6 +244,7 @@ MIGRACIONES_BOVEDA = (
     ("0040_audiencia_en_una_sentencia.sql", (
         "encuesta_audiencia_agregado.huella", "audiencia_trabajo",
     )),
+    ("0041_trabajos_trabados.sql", ("ingesta_intervencion",)),
 )
 
 # Objetos que una migración creó y una posterior **retiró** (los tiró sin

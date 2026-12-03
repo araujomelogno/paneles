@@ -690,7 +690,26 @@ const CATALOGO_ALCHEMER_DEMO = [
 ];
 /* Para las pruebas de pantalla: `alchemerLento` deja sin respuesta los
    pedidos que llaman a Alchemer, como un corte de 60 s. */
-export const ajustesDemo = { alchemerLento: false, audienciaDiferidaDesde: 2000 };
+export const ajustesDemo = { alchemerLento: false, audienciaDiferidaDesde: 2000,
+  // D101 — el id de un mensaje cuyo envío quedó trabado (como el trabajo 40).
+  envioTrabadoDe: null };
+
+function trabajoTrabadoDemo(mensaje) {
+  let t = bd.trabajos.find((x) => x.destino.tipo === 'mensaje' && x.destino.id === mensaje.id
+    && !x.terminal);
+  if (!t) {
+    t = { trabajo_id: 9000 + mensaje.id, destino: { tipo: 'mensaje', id: mensaje.id },
+          estado: 'procesando', estado_etiqueta: 'Procesando', terminal: false,
+          lotes_total: 8, lotes_ok: 5, lotes_fallidos: 0, lotes_en_curso: 0,
+          lotes_pendientes: 3, lotes_cancelados: 0, filas_total: 390, filas_procesadas: 250,
+          porcentaje: 62, operacion: 'envio', resumen: null, fallidos: [],
+          trabado: true, minutos_sin_progreso: 52, sin_progreso_desde: diasAtras(52 / 1440),
+          acciones_trabado: ['reanudar', 'cerrar'], intervenciones: [],
+          creado_en: diasAtras(60 / 1440) };
+    bd.trabajos.push(t);
+  }
+  return t;
+}
 // D100 · R-AUD.3 — los agregados grandes de la demo: avanzan de estado con
 // cada consulta, como la tarea de verdad.
 const trabajosDeAudienciaDemo = [];
@@ -5390,7 +5409,14 @@ function previaDemo(encuesta, mensaje, cual) {
     etiquetas: MOTIVOS_DE_EXCLUSION_DEMO,
     avisos: ya.length ? [`${ya.length} persona(s) ya recibieron este mensaje y lo van a recibir `
       + 'de nuevo. Para no repetírselo, elegí «No enviado aún».'] : [],
-    motivos, puede_enviar: !motivos.length, envio_en_curso: null, _destinatarios: contactables,
+    motivos, puede_enviar: !motivos.length, _destinatarios: contactables,
+    envio_en_curso: ajustesDemo.envioTrabadoDe === mensaje.id ? (() => {
+      const t = trabajoTrabadoDemo(mensaje);
+      return { trabajo_id: t.trabajo_id, estado: t.estado, trabado: t.trabado,
+               sin_progreso_desde: t.sin_progreso_desde,
+               minutos_sin_progreso: t.minutos_sin_progreso,
+               acciones_trabado: t.acciones_trabado };
+    })() : null,
   };
 }
 
@@ -5500,6 +5526,30 @@ function responderConvocatoriaDemo(metodo, partes, cuerpo, consulta) {
     }
     const trabajo = bd.trabajos.find((t) => t.trabajo_id === Number(partes[1]));
     if (metodo === 'GET' && trabajo) return trabajo;
+    // D101 · R-ENV.2 — reanudar o cerrar un trabajo trabado.
+    if (metodo === 'POST' && trabajo && partes[2] === 'trabado') {
+      if (!trabajo.trabado) {
+        throw new ErrorDemo('Este trabajo no está trabado.', 409, { motivo: 'no_trabado' });
+      }
+      const intervencion = { accion: partes[3], lotes: [5, 6, 7], estado_anterior: trabajo.estado,
+        actor_email: 'demo@equipos.com.uy', creado_en: ahora() };
+      ajustesDemo.envioTrabadoDe = null;
+      if (partes[3] === 'reanudar') {
+        Object.assign(trabajo, { trabado: false, acciones_trabado: [], estado: 'terminada',
+          estado_etiqueta: 'Terminada', terminal: true, lotes_ok: 8, lotes_pendientes: 0,
+          filas_procesadas: 390, porcentaje: 100,
+          resumen: { enviados: 140, fallidos: 0, salteados: 0, excluidos_al_enviar: 0 } });
+        trabajo.intervenciones.push(intervencion);
+        return { ...trabajo, reencolados: [5, 6, 7] };
+      }
+      Object.assign(trabajo, { trabado: false, acciones_trabado: [],
+        estado: 'terminada_con_errores', estado_etiqueta: 'Terminada con errores',
+        terminal: true, lotes_fallidos: 3, lotes_pendientes: 0, porcentaje: 100,
+        resumen: { enviados: 250, fallidos: 0, salteados: 0, excluidos_al_enviar: 0 },
+        fallidos: [5, 6, 7].map((indice) => ({ indice, error: 'Cerrado a mano.' })) });
+      trabajo.intervenciones.push(intervencion);
+      return trabajo;
+    }
     return undefined;
   }
   if (partes[0] !== 'encuestas' || partes.length < 3) return undefined;

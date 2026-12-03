@@ -3485,6 +3485,15 @@ async function seguirIngesta(trabajoId, { avance, esCarga, alTerminar,
       // Detenida con un lote todavía en curso: se espera a que termine para
       // decir cuántos entraron.
       if (estado.terminal && !estado.lotes_en_curso) break;
+      // D101 · R-ENV.2 — sin progreso: se deja de esperar y se ofrece qué hacer.
+      if (estado.trabado) {
+        control.remove();
+        avance.cerrar();
+        avisarDeTrabado(estado, {
+          alReanudar: () => reanudarIngesta(trabajoId, { esCarga, alTerminar }),
+          alCerrar: () => alTerminar?.() });
+        return estado;
+      }
       await new Promise((listo) => setTimeout(listo, MS_ENTRE_CONSULTAS));
     }
   } finally {
@@ -4068,12 +4077,102 @@ async function abrirEnvioDeMensaje(encuesta, mensaje) {
       $('#envio-previa', caja).innerHTML = pintarPrevia(previa);
       boton.textContent = `Enviar a ${previa.recibiran}`;
       boton.disabled = !previa.puede_enviar || !!previa.envio_en_curso;
+      // D101 — el envío en curso: seguirlo, o intervenirlo si está trabado.
+      const enCurso = previa.envio_en_curso;
+      const seguir = () => seguirEnvio(enCurso.trabajo_id, mensaje,
+                                       () => recargarConvocatoria(encuesta));
+      $('[data-ver-envio]', caja)?.addEventListener('click', () => { cerrarModal(); seguir(); });
+      $('[data-trabado-reanudar]', caja)?.addEventListener('click', async () => {
+        cerrarModal();
+        await intervenirTrabado(enCurso.trabajo_id, 'reanudar', { alReanudar: seguir });
+      });
+      $('[data-trabado-cerrar]', caja)?.addEventListener('click', async () => {
+        // La confirmación reemplaza a este modal: al cerrar, se vuelve a abrir
+        // con la vista previa nueva (ya sin el envío en curso).
+        await intervenirTrabado(enCurso.trabajo_id, 'cerrar', {
+          alCerrar: () => abrirEnvioDeMensaje(encuesta, mensaje) });
+      });
     } catch (error) {
       $('#envio-previa', caja).innerHTML = alerta(error.message);
     }
   };
   $('#envio-publico', caja).onchange = pintar;
   await pintar();
+  return caja;
+}
+
+/* D101 · R-ENV.1/2 — el envío en curso, en la vista previa. Si avanza, se
+   puede seguir; si está trabado (sin progreso hace rato), se dice desde
+   cuándo y se ofrece reanudar lo que falta o cerrarlo. */
+function avisoDeEnvioEnCurso(enCurso) {
+  if (enCurso.trabado) {
+    return `<div class="alert alert-warn" data-envio-trabado>
+      El envío en curso de este mensaje <strong>no avanza desde
+      ${esc(fechaHora(enCurso.sin_progreso_desde))}</strong> (hace
+      ${enCurso.minutos_sin_progreso} min): probablemente se cortó.
+      <div class="toolbar" style="margin-top:.5rem">
+        <button type="button" class="btn btn-orange btn-sm" data-trabado-reanudar
+          >Reanudar lo que falta</button>
+        <button type="button" class="btn btn-outline btn-sm" data-trabado-cerrar
+          >Cerrarlo</button></div>
+      <p class="small" style="margin-top:.4rem">Reanudar no le repite el mensaje a nadie que
+        ya lo tenga. Cerrarlo deja lo que falta sin enviar: después se manda con
+        «No enviado aún».</p></div>`;
+  }
+  return `<div class="alert alert-warn" data-envio-en-curso>Ya hay un envío de este mensaje
+    en curso. Esperá a que termine para lanzar otro.
+    <button type="button" class="btn btn-outline btn-sm" data-ver-envio>Ver su avance</button>
+    </div>`;
+}
+
+/* D101 · R-ENV.2 — las dos salidas de un trabajo trabado. Lo usan la vista
+   previa de un envío y el seguimiento de un envío o una ingesta. */
+async function intervenirTrabado(trabajoId, accion, { alReanudar, alCerrar } = {}) {
+  if (accion === 'cerrar') {
+    const ok = await confirmar({
+      titulo: 'Cerrar el trabajo trabado',
+      cuerpo: `<p>Lo que falta queda <strong>sin hacer</strong> (los lotes, fallidos) y el
+        trabajo se cierra con errores. Lo que ya se hizo, queda.</p>
+        <p class="small muted">Queda registrado quién lo cerró y cuándo.</p>`,
+      textoOk: 'Cerrarlo' });
+    if (!ok) return null;
+  }
+  try {
+    const salida = accion === 'cerrar' ? await api.ingestas.cerrarTrabado(trabajoId)
+      : await api.ingestas.reanudarTrabado(trabajoId);
+    toast(accion === 'cerrar' ? 'Trabajo cerrado. Quedó registrado.'
+      : `Reanudado: ${(salida.reencolados || []).length} lote(s) en cola.`, 'ok');
+    await (accion === 'cerrar' ? alCerrar : alReanudar)?.(salida);
+    return salida;
+  } catch (error) {
+    toast(error.message, 'err');
+    return null;
+  }
+}
+
+function avisarDeTrabado(estado, opciones) {
+  const caja = modal({
+    titulo: 'Este trabajo no avanza',
+    ancho: '560px',
+    cuerpo: `<p>No hay progreso desde <strong>${esc(fechaHora(estado.sin_progreso_desde))}</strong>
+        (hace ${estado.minutos_sin_progreso} min): probablemente se cortó.</p>
+      <p class="small">${estado.lotes_ok} de ${estado.lotes_total} lote(s) terminados ·
+        ${estado.lotes_pendientes + estado.lotes_en_curso} por hacer.</p>
+      <p class="small muted">Reanudar vuelve a encolar lo que falta (en un envío, no se le
+        repite a nadie que ya lo tenga). Cerrarlo lo deja terminado con errores.</p>`,
+    acciones: [
+      { texto: 'Después', clase: 'btn-outline', onClick: cerrarModal },
+      { texto: 'Cerrarlo', clase: 'btn-outline', onClick: async () => {
+          cerrarModal();
+          await intervenirTrabado(estado.trabajo_id, 'cerrar', opciones);
+        } },
+      { texto: 'Reanudar', clase: 'btn-orange', onClick: async () => {
+          cerrarModal();
+          await intervenirTrabado(estado.trabajo_id, 'reanudar', opciones);
+        } },
+    ],
+  });
+  caja.dataset.trabado = String(estado.trabajo_id);
   return caja;
 }
 
@@ -4095,8 +4194,7 @@ function pintarPrevia(previa) {
       <ul>${excluidos.map(([motivo, n]) => `<li data-motivo="${esc(motivo)}">${n} — ${esc(
         (previa.etiquetas || {})[motivo] || motivo)}</li>`).join('')}</ul></div>` : ''}
     ${(previa.avisos || []).map((a) => alerta(a, 'warn')).join('')}
-    ${previa.envio_en_curso ? alerta('Ya hay un envío de este mensaje en curso. '
-      + 'Esperá a que termine para lanzar otro.', 'warn') : ''}
+    ${previa.envio_en_curso ? avisoDeEnvioEnCurso(previa.envio_en_curso) : ''}
     ${(previa.motivos || []).length ? `<div class="alert alert-warn" data-motivos>No se puede
       enviar:<ul>${previa.motivos.map((m) => `<li>${esc(m)}</li>`).join('')}</ul></div>` : ''}
     ${previa.urls && !previa.urls.coinciden
@@ -4115,6 +4213,14 @@ async function seguirEnvio(trabajoId, mensaje, alTerminar) {
       avance.medido(`${estadoTrabajo.estado_etiqueta} · ${estadoTrabajo.filas_procesadas} de `
         + `${estadoTrabajo.filas_total} destinatario(s)`, (estadoTrabajo.porcentaje || 0) / 100);
       if (estadoTrabajo.terminal) break;
+      // D101 · R-ENV.2 — sin progreso: se deja de esperar y se ofrece qué hacer.
+      if (estadoTrabajo.trabado) {
+        avance.cerrar();
+        avisarDeTrabado(estadoTrabajo, {
+          alReanudar: () => seguirEnvio(trabajoId, mensaje, alTerminar),
+          alCerrar: () => alTerminar?.() });
+        return;
+      }
       // eslint-disable-next-line no-await-in-loop
       await new Promise((listo) => setTimeout(listo, MS_ENTRE_CONSULTAS));
     }

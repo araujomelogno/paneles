@@ -77,6 +77,8 @@ TABLAS_BOVEDA = [
     "alchemer_encuesta", "alchemer_sincronizacion", "alchemer_sincronizacion_pagina",
     # D100 — el agregado de audiencia en segundo plano.
     "audiencia_trabajo",
+    # D101 — quién reanudó o cerró un trabajo trabado.
+    "ingesta_intervencion",
 ]
 
 # R3.14 — el catálogo de atributos **no** se trunca: `sexo`, `localidad`,

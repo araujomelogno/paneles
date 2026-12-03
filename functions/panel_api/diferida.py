@@ -78,6 +78,23 @@ LOTE_CANCELADO = "cancelado"
 # que impide lanzar dos veces el mismo mensaje a la vez.
 DESTINOS = ("encuesta", "carga", "mensaje")
 
+# D101 · R-ENV.2 — un trabajo activo sin progreso por más de este plazo está
+# **trabado**: un lote que nadie tomó (la tarea no pudo ni conectarse a la
+# base) o que quedó a mitad (la función murió). Más que el tiempo máximo de
+# una tarea (30 min), para que un lote que de verdad está trabajando no se vea
+# trabado. Se reanuda o se cierra a mano (`reanudar_trabado`,
+# `cerrar_trabado`), y queda registrado.
+TRABADO_MINUTOS = 35
+ACCION_REANUDAR = "reanudar"
+ACCION_CERRAR = "cerrar"
+
+
+def minutos_para_trabado():
+    try:
+        return max(1, int(os.environ.get("TRABAJO_TRABADO_MINUTOS") or TRABADO_MINUTOS))
+    except ValueError:
+        return TRABADO_MINUTOS
+
 
 class ErrorDeDatos(DatosInvalidos):
     """Un fallo que reintentar no arregla.
@@ -489,10 +506,144 @@ def estado(conn, trabajo_id, con_lotes=False):
             "filas_procesadas": int(fila["filas_procesadas"]),
             "filas_total": fila["filas_total"],
         }
+    # D101 · R-ENV.2 — si no avanza, se dice, con lo que se puede hacer.
+    salida.update(trabado(conn, trabajo_id, fila["estado"]))
+    salida["intervenciones"] = intervenciones(conn, trabajo_id)
     if con_lotes:
         salida["lotes"] = lotes_de(conn, trabajo_id)
     salida["fallidos"] = lotes_de(conn, trabajo_id, solo_fallidos=True)
     return salida
+
+
+# ── D101 · R-ENV.2 · Un trabajo no queda activo para siempre ─────────
+
+def trabado(conn, trabajo_id, estado_del_trabajo=None):
+    """`{trabado, sin_progreso_desde, minutos_sin_progreso, acciones}`.
+
+    Trabado = activo (encolado o procesando) y sin ningún movimiento —un lote
+    que empieza, termina o falla, o una intervención— desde hace más de
+    `minutos_para_trabado()`. Se calcula al leer: no hay un proceso que lo
+    marque, así que no puede faltar el que lo marque."""
+    fila = db.una(conn, """
+        select t.estado,
+               greatest(t.creado_en,
+                        (select max(l.actualizado_en) from ingesta_lote l
+                          where l.trabajo_id = t.id),
+                        (select max(i.creado_en) from ingesta_intervencion i
+                          where i.trabajo_id = t.id)) as ultimo,
+               extract(epoch from now() - greatest(
+                        t.creado_en,
+                        (select max(l.actualizado_en) from ingesta_lote l
+                          where l.trabajo_id = t.id),
+                        (select max(i.creado_en) from ingesta_intervencion i
+                          where i.trabajo_id = t.id)))::int as segundos
+          from ingesta_trabajo t where t.id = %s
+    """, (trabajo_id,))
+    if not fila:
+        raise NoEncontrado(f"No existe el trabajo de ingesta {trabajo_id}.")
+    activo = (estado_del_trabajo or fila["estado"]) in ACTIVOS
+    esta_trabado = activo and fila["segundos"] > minutos_para_trabado() * 60
+    return {"trabado": esta_trabado,
+            "sin_progreso_desde": fila["ultimo"].isoformat() if fila["ultimo"] else None,
+            "minutos_sin_progreso": fila["segundos"] // 60 if activo else None,
+            "acciones_trabado": [ACCION_REANUDAR, ACCION_CERRAR] if esta_trabado else []}
+
+
+def intervenciones(conn, trabajo_id):
+    return [{**f, "creado_en": f["creado_en"].isoformat(),
+             "sin_progreso_desde": (f["sin_progreso_desde"].isoformat()
+                                    if f["sin_progreso_desde"] else None)}
+            for f in db.todas(conn, """
+                select accion, lotes, estado_anterior, sin_progreso_desde, actor_email,
+                       actor_uid, creado_en
+                  from ingesta_intervencion where trabajo_id = %s order by creado_en, id
+            """, (trabajo_id,))]
+
+
+def _exigir_trabado(conn, trabajo_id):
+    trabajo = _trabajo(conn, trabajo_id)
+    situacion = trabado(conn, trabajo_id, trabajo["estado"])
+    if not situacion["trabado"]:
+        raise Conflicto(
+            "Este trabajo no está trabado: " + (
+                f"avanzó hace {situacion['minutos_sin_progreso']} min; se puede intervenir "
+                f"después de {minutos_para_trabado()} min sin progreso."
+                if trabajo["estado"] in ACTIVOS else "ya terminó."),
+            {"trabajo_id": trabajo_id, "estado": trabajo["estado"], "motivo": "no_trabado"})
+    return trabajo, situacion
+
+
+def _registrar_intervencion(conn, trabajo_id, accion, lotes, estado_anterior,
+                            sin_progreso_desde, actor):
+    db.ejecutar(conn, """
+        insert into ingesta_intervencion
+               (trabajo_id, accion, lotes, estado_anterior, sin_progreso_desde,
+                actor_uid, actor_email)
+        values (%s, %s, %s, %s, %s, %s, %s)
+    """, (trabajo_id, accion, list(lotes), estado_anterior, sin_progreso_desde,
+          getattr(actor, "uid", None), getattr(actor, "email", None)))
+
+
+def reanudar_trabado(conn, trabajo_id, actor=None, encolador=None):
+    """R-ENV.2 — vuelve a encolar los lotes que faltan de un trabajo
+    trabado: los pendientes (nadie los tomó) y los que quedaron a mitad
+    (`procesando`, la función murió). Reprocesar es seguro: la ingesta es
+    idempotente y un envío **saltea a quien ya tiene registro en `envio`**
+    en este trabajo, así que lo que ya salió no se repite."""
+    trabajo, situacion = _exigir_trabado(conn, trabajo_id)
+    lotes = db.todas(conn, """
+        select indice, intentos, filas is not null as tiene_filas from ingesta_lote
+         where trabajo_id = %s and estado in (%s, %s) order by indice
+    """, (trabajo_id, LOTE_PENDIENTE, LOTE_PROCESANDO))
+    sin_filas = [f["indice"] for f in lotes if not f["tiene_filas"]]
+    if sin_filas:
+        raise Conflicto(
+            f"Los lotes {sin_filas} ya no tienen sus filas guardadas: no se pueden "
+            f"reanudar. Cerralo y volvé a lanzarlo.", {"lotes": sin_filas})
+    indices = [f["indice"] for f in lotes]
+    db.ejecutar(conn, """update ingesta_lote set estado = %s, actualizado_en = now()
+                          where trabajo_id = %s and estado = %s""",
+                (LOTE_PENDIENTE, trabajo_id, LOTE_PROCESANDO))
+    _registrar_intervencion(conn, trabajo_id, ACCION_REANUDAR, indices, trabajo["estado"],
+                            situacion["sin_progreso_desde"], actor)
+    conn.commit()
+    encolador = encolador or crear_encolador()
+    # Un sufijo propio: Cloud Tasks recuerda los nombres de las tareas que ya
+    # pasaron, y sin él rechazaría estas por duplicadas.
+    sufijo = int(time.time())
+    for fila in lotes:
+        encolador.encolar(trabajo_id, fila["indice"], intento=f"t{sufijo}-{fila['intentos']}")
+    print(f"[ingesta] reanudado trabajo trabado={trabajo_id} lotes={indices} "
+          f"por={getattr(actor, 'email', None) or getattr(actor, 'uid', None)}", flush=True)
+    salida = estado(conn, trabajo_id)
+    salida["reencolados"] = indices
+    return salida
+
+
+def cerrar_trabado(conn, trabajo_id, actor=None):
+    """R-ENV.2 — cierra un trabajo trabado: los lotes que faltan pasan a
+    `fallido` (se pueden reintentar después) y el trabajo queda «terminada
+    con errores» —o «fallida» si no entró ninguno—. Deja de ser el activo de
+    su destino: el mensaje se puede volver a enviar («No enviado aún» incluye a
+    quien no recibió)."""
+    trabajo, situacion = _exigir_trabado(conn, trabajo_id)
+    indices = [f["indice"] for f in db.todas(conn, """
+        select indice from ingesta_lote where trabajo_id = %s and estado in (%s, %s)
+         order by indice""", (trabajo_id, LOTE_PENDIENTE, LOTE_PROCESANDO))]
+    db.ejecutar(conn, """
+        update ingesta_lote set estado = %s, reintentable = true, actualizado_en = now(),
+               error = %s
+         where trabajo_id = %s and estado in (%s, %s)
+    """, (LOTE_FALLIDO, f"Cerrado a mano: el trabajo no avanzaba desde "
+                        f"{situacion['sin_progreso_desde']}.",
+          trabajo_id, LOTE_PENDIENTE, LOTE_PROCESANDO))
+    _registrar_intervencion(conn, trabajo_id, ACCION_CERRAR, indices, trabajo["estado"],
+                            situacion["sin_progreso_desde"], actor)
+    conn.commit()
+    _cerrar_si_termino(conn, trabajo_id)
+    print(f"[ingesta] cerrado trabajo trabado={trabajo_id} lotes={indices} "
+          f"por={getattr(actor, 'email', None) or getattr(actor, 'uid', None)}", flush=True)
+    return estado(conn, trabajo_id)
 
 
 def lotes_de(conn, trabajo_id, solo_fallidos=False):
@@ -558,7 +709,7 @@ CONCATENABLES = (
 )
 
 
-def _tomar_lote(conn, trabajo_id, indice):
+def _tomar_lote(conn, trabajo_id, indice, retomar=False):
     """Marca el lote como en curso y devuelve su trabajo. `None` si ya está.
 
     El `update ... where estado in (...)` en una sola sentencia es lo que
@@ -566,15 +717,20 @@ def _tomar_lote(conn, trabajo_id, indice):
     tarea dos veces, y de dos tareas simultáneas sobre el mismo lote solo una
     gana la fila. La otra ve `None` y se va sin trabajar.
     """
+    # D101 — `retomar`: es un reintento de Cloud Tasks, así que el intento
+    # anterior ya terminó (falló o la función murió). Si dejó el lote
+    # `procesando`, sin esto quedaría así para siempre.
+    estados = (LOTE_PENDIENTE, LOTE_FALLIDO, LOTE_PROCESANDO) if retomar \
+        else (LOTE_PENDIENTE, LOTE_FALLIDO)
     fila = db.una(
         conn,
         """update ingesta_lote
               set estado = %s, intentos = intentos + 1,
                   actualizado_en = now(), error = null, reintentable = null
             where trabajo_id = %s and indice = %s
-              and estado in (%s, %s)
+              and estado = any(%s)
         returning id, filas, filas_total, intentos""",
-        (LOTE_PROCESANDO, trabajo_id, indice, LOTE_PENDIENTE, LOTE_FALLIDO))
+        (LOTE_PROCESANDO, trabajo_id, indice, list(estados)))
     if not fila:
         return None
     # Tomar un lote **reabre** el trabajo, venga del estado que venga. No es
@@ -668,13 +824,19 @@ def _ingestar_el_lote(conn_boveda, conn_semantica, trabajo, filas, proveedor):
 
 
 def procesar_lote(conn_boveda, conn_semantica, trabajo_id, indice,
-                  proveedor=None):
+                  proveedor=None, reintento=0, ultimo_intento=False):
     """Procesa un lote. Es lo que corre la tarea de Cloud Tasks.
 
     Devuelve `{estado, ...}`. **No** levanta la excepción de un fallo de
     datos: la deja registrada y devuelve `fallido`, porque propagarla haría
     que Cloud Tasks reintentara algo que no se arregla reintentando. Un
     fallo transitorio sí se propaga, que es como se pide el reintento.
+
+    D101 · R-ENV.2 — `reintento` es el número de reintento de Cloud Tasks
+    (0 la primera vez) y `ultimo_intento`, si no le queda otro. En el
+    último, un fallo transitorio **no** se propaga: el lote queda `fallido`
+    y el trabajo se cierra «con errores», en lugar de quedar activo para
+    siempre esperando un reintento que no va a llegar.
     """
     trabajo = _trabajo(conn_boveda, trabajo_id)
     # D92 · R-CAN-C.4 — una tarea de Cloud Tasks que ya estaba encolada
@@ -685,7 +847,7 @@ def procesar_lote(conn_boveda, conn_semantica, trabajo_id, indice,
             conn_boveda, trabajo_id, indice) == LOTE_CANCELADO:
         return {"estado": LOTE_CANCELADO, "trabajo_id": trabajo_id,
                 "indice": indice}
-    lote = _tomar_lote(conn_boveda, trabajo_id, indice)
+    lote = _tomar_lote(conn_boveda, trabajo_id, indice, retomar=bool(reintento))
     if lote is None:
         # Ya lo tomó otra tarea, o ya terminó. Las dos cosas son normales con
         # entrega duplicada y ninguna es un error.
@@ -705,9 +867,17 @@ def procesar_lote(conn_boveda, conn_semantica, trabajo_id, indice,
         conn_semantica.rollback()
         conn_boveda.rollback()
         reintentable = not isinstance(error, (ErrorDeDatos, DatosInvalidos))
-        _marcar_fallido(conn_boveda, trabajo_id, indice, str(error),
+        mensaje = str(error)
+        if reintentable and ultimo_intento:
+            mensaje = f"{mensaje} (agotó los reintentos automáticos)"
+        _marcar_fallido(conn_boveda, trabajo_id, indice, mensaje,
                         reintentable=reintentable)
         _cerrar_si_termino(conn_boveda, trabajo_id)
+        if reintentable and ultimo_intento:
+            print(f"[ingesta] lote agotó los reintentos trabajo={trabajo_id} "
+                  f"indice={indice}", flush=True)
+            return {"estado": LOTE_FALLIDO, "trabajo_id": trabajo_id, "indice": indice,
+                    "error": mensaje, "reintentable": True, "agoto_reintentos": True}
         if reintentable:
             # Se propaga: el 5xx es lo que le dice a Cloud Tasks que lo
             # vuelva a intentar con espera creciente.

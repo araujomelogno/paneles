@@ -861,6 +861,20 @@ personas diera 502 y que los reintentos agotaran las conexiones de la bóveda.
   cortada) vuelven como 503 con un mensaje (`db.traducir_error`), y la
   pantalla explica un 502 sin cuerpo (`api.mensajeSinCuerpo`).
 
+Desde el PEDIDO de envíos trabados (D101, `boveda/0041`):
+
+- **Ningún trabajo diferido queda activo para siempre.** En el último
+  reintento de Cloud Tasks (`X-CloudTasks-TaskRetryCount`) un fallo
+  transitorio cierra el lote como fallido en lugar de propagarse, y un
+  reintento retoma el lote que quedó `procesando`. Lo que ni así se cierra
+  (las tareas no llegaron a la base) se ve **trabado** al leer
+  (`diferida.trabado`, `TRABAJO_TRABADO_MINUTOS`): no agreguen un proceso que
+  lo marque.
+- **Un trabado se reanuda o se cierra a mano, y queda registrado**
+  (`ingesta_intervencion`). No lo resuelvan por SQL. Reanudar un envío usa el
+  mismo trabajo, y por eso no le repite el mensaje a nadie con fila en `envio`.
+- `diferida.trabajo_activo` devuelve **`trabajo_id`**, no `id`.
+
 ## Reglas de negocio que el código debe respetar
 
 - No se puede convocar ni incluir en muestreo a una persona sin `consentimiento` **vigente** para la finalidad correspondiente.

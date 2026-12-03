@@ -14,6 +14,11 @@ pantalla existe desde la fase 3 y el manual nunca la había cubierto. La parte
 de reglas se documenta breve, porque lo que se agregó en esta fase es el
 optimizador.
 
+> **Envíos trabados · 2026-12-03.** PEDIDO de envíos trabados (D101). La 5.13
+> suma **un envío que no avanza**: cuándo se marca trabado y sus dos salidas,
+> reanudar lo que falta (sin repetirle el mensaje a nadie) o cerrarlo, las dos
+> registradas. Sin capturas nuevas; PDF regenerado.
+
 > **Agregar audiencia sin cortes · 2026-12-02.** PEDIDO de agregar audiencia
 > (D100). La 5.14 suma que un agregado es **todo o nada**, que repetirlo no
 > duplica, que las listas de más de 2.000 personas van **en segundo plano**

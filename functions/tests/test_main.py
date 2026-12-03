@@ -100,6 +100,8 @@ NO_SON_SECRETOS = frozenset({
     "ALCHEMER_TIEMPO_S",
     # D100 · R-AUD.3 — desde cuántas personas el agregado va en segundo plano.
     "AUDIENCIA_DIFERIDA_DESDE",
+    # D101 · R-ENV.2 — después de cuántos minutos sin progreso un trabajo está trabado.
+    "TRABAJO_TRABADO_MINUTOS",
     # R-WA.5 (D98) — cuánto se conserva lo de afuera y el aviso crudo. Son
     # plazos de conservación, no credenciales.
     "WHATSAPP_CONSERVAR_AFUERA_DIAS", "WHATSAPP_CONSERVAR_AVISO_DIAS",

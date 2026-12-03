@@ -625,8 +625,17 @@ def lanzar(conn, encuesta_id, mensaje_id, cual, actor=None, solo_revisar=False,
 
 
 def _en_curso(conn, mensaje_id):
+    """El envío activo de este mensaje, para la vista previa.
+
+    D101 · R-ENV.1 — `trabajo_activo` devuelve el id como `trabajo_id`.
+    Leerlo con la clave `id` daba un 500 justo cuando había un envío en curso, que es
+    el caso que la pantalla tiene que explicar. Trae además si está trabado
+    (R-ENV.2), para ofrecer reanudarlo o cerrarlo."""
     activo = diferida.trabajo_activo(conn, DESTINO, mensaje_id)
-    return {"trabajo_id": activo["id"]} if activo else None
+    if not activo:
+        return None
+    return {"trabajo_id": activo["trabajo_id"], "estado": activo["estado"],
+            **diferida.trabado(conn, activo["trabajo_id"], activo["estado"])}
 
 
 # ════════════════════════════════════════════════════════════════════
