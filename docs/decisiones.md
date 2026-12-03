@@ -6191,3 +6191,128 @@ respondía 500. Se resolvió a mano por SQL, sin registro.
 `web/public/js/paginas/encuestas.js`, `web/public/js/demo.js`. Pruebas:
 `functions/tests/test_pedido_envios_trabados.py`,
 `functions/tests/test_pantallas_envios_trabados.py`.
+
+## D102 · Consultas más expresivas: casillas, pasos en palabras y composición del resultado
+
+`specs/SPEC_consultas_y_seguimiento_de_mensajes.md` (R-CON.1 a R-CON.3).
+
+- **R-CON.2 — casillas.** Un criterio sobre un atributo con categorías se elige
+  con casillas de las categorías del catálogo: una marcada es `eq`, varias `in`
+  y «excepto» `not_in` («no es ninguno de»). Escribir «Montevideo,Canelones» a
+  mano dejaba el filtro en cero ante cualquier diferencia con la clave
+  canónica. Lo que no tiene categorías (la edad, un numérico) sigue con
+  operador y valor. **No cambia el criterio**: es la misma forma que ya
+  guardaban las consultas (una lista), así que las guardadas se leen igual.
+- **R-CON.1 — cómo se armó la audiencia, en palabras.** Cada paso se despliega
+  con sus criterios contados como se dirían, el panel, el modo, la semilla,
+  cuántas se pidieron y cuántas entraron, y «Revisar consulta» abre Consultas
+  con esa definición. La descripción la arma el servidor
+  (`descripcion_consulta.describir`) **al leer**: lo que nombra por id
+  (atributo, categoría, temática, área, cliente, encuesta, panel) se busca en
+  la base, y si ya no existe se muestra como se guardó y se marca
+  (`vigente = false`, con el motivo). Nunca es un error: el paso pasó.
+- **R-CON.3 — la composición del resultado** (`POST /consultas/composicion`,
+  permiso `consultar`). Sin criterios semánticos: el segmento completo, la
+  muestra que se ve —la misma semilla y página, por `ORDEN_DE_SORTEO`— y la
+  diferencia por categoría en puntos, marcando la que se aparta más que el
+  umbral (`COMPOSICION_UMBRAL_DIFERENCIA_PP`, 5 por defecto; la pantalla lo
+  puede cambiar por pedido). Con criterios semánticos: la composición de las
+  personas del resultado (`ids_persona`, hasta 5.000). Se resuelve en la
+  bóveda con las funciones de `composicion.py` (las mismas dimensiones y
+  cruces que la sección Composición: un solo componente de cruce,
+  `composicion.js`), sin abrir el store semántico ni llamar a Claude. Volver a
+  sortear la recalcula. Las temáticas especiales siguen el permiso de siempre
+  (`tematicas.exigir_permiso_para_criterios`).
+
+**Dónde vive.** `functions/panel_api/descripcion_consulta.py`,
+`functions/panel_api/composicion.py`, `functions/panel_api/encuestas.py`
+(`pasos_de_audiencia`), `functions/panel_api/ruteo.py`,
+`web/public/js/paginas/consultas.js`, `web/public/js/paginas/composicion.js`,
+`web/public/js/paginas/encuestas.js`.
+
+## D103 · El estado de un mensaje es el de su último envío, y se le puede mandar a una persona
+
+R-SEG.1 y R-SEG.3.
+
+- **El error del filtro.** «Lo recibió» y «no lo recibió» tenían que ser
+  complementarios y la pantalla los mostraba iguales: no había un estado
+  explícito por persona, y «recibió» se leía con reglas distintas en lugares
+  distintos. Ahora hay **una** definición: el estado de una persona con un
+  mensaje es el de su **último** envío de ese mensaje
+  (`mensajes.estado_de_mensaje`, y en SQL `mensajes.condicion_de_estados`, que
+  pregunta por la misma fila). «No enviado» es no tener ninguno; «Con error» es
+  que el último falló, aunque uno anterior haya llegado. Los cinco estados son
+  una partición: dos selecciones complementarias nunca comparten a nadie, y hay
+  una prueba que lo recorre.
+- **Selección múltiple** (`estado_mensaje=leido,entregado`). `recibio=si|no`
+  sigue funcionando (y sin estados, elegir un mensaje es «lo recibió», como
+  antes). Un estado desconocido, o un estado sin mensaje, es 400.
+- **Cada fila trae su estado** y, si falló, el motivo en palabras
+  (`motivo_de`: el código de Meta traducido, o el texto tal como llegó).
+- **Enviar a una persona** (`publico = individual`, `id_persona`). Es el mismo
+  envío: vía diferida, el mismo gate, el mismo control de plantilla y URL de
+  D91 en cada lote, su fila en `envio` y su trabajo con
+  `plan.individual = true`. Si ya lo recibió, la previa dice cuándo y en qué
+  estado, y enviar sin `confirmar_reenvio` es 409 `ya_recibio`. Solo a quien
+  está en la convocatoria (404 si no), y como cualquier envío, bloqueado si
+  hay otro del mismo mensaje en curso (índice de la `0029`).
+
+## D104 · La vista por envío, los motivos de Meta y los números sin WhatsApp
+
+R-SEG.2 y P1, `boveda/0042`.
+
+- **Un lanzamiento es un trabajo** de la vía diferida con destino `mensaje`
+  (`GET …/mensajes/<id>/lanzamientos`): cuándo, quién, a qué público,
+  destinatarios y cuántos en cada estado. Lo enviado antes del seguimiento (sin
+  trabajo) se agrupa como «anteriores». Cada uno lista sus destinatarios
+  paginados, con filtro por estado, búsqueda por nombre o celular y los
+  fallidos agrupados por motivo.
+- **`envio.error_codigo`** guarda el código de Meta, al enviar (del error de la
+  API) y por el webhook. El texto sirve para leer uno; el código es lo que
+  agrupa y traduce (`mensajes.MOTIVOS_DE_META`).
+- **El celular completo** lo ve quien ve el contacto en la ficha
+  (`reidentificar`: admin y operaciones); el resto, enmascarado. El **CSV** es
+  de quien envía (`enviar_mensajes`) y cada exportación deja su fila en
+  `envio_exportacion` (quién, filtro, filas, si con celulares completos).
+- **P1 — números sin WhatsApp.** Un fallido con 131026 marca
+  `celular_sin_whatsapp` (persona + celular en E.164). Mientras la persona
+  tenga **ese** número queda afuera de los envíos por WhatsApp siguientes
+  (`sin_whatsapp` en la previa); si cambia de número, la marca no la alcanza, y
+  una entrega posterior la borra. La ficha lo avisa sin mostrar el número. La
+  exclusión vive en `mensajes._contactables`, no en
+  `preferencias.filtrar_contactables`: es un hecho del canal, no un
+  consentimiento. La baja se la lleva (cascade sobre `persona`).
+- **P1 — contadores clicables.** Los contadores de Mensajes llevan a la
+  convocatoria filtrada por ese mensaje y ese estado.
+
+## D105 · El envío de prueba no es una persona
+
+R-SEG.4, `boveda/0042`.
+
+- **`envio_prueba`**, no `envio`: `envio.id_persona` es obligatorio y una
+  prueba no debe poder pasar por persona (aparecería en composiciones,
+  consultas y fatiga). No crea persona, participación ni convocatoria ni
+  cuenta en los contadores ni en los públicos.
+- **El botón lleva `prueba`** (`mensajes.VALOR_DE_PRUEBA`), nunca un
+  `id_persona`; en un Flow, el `flow_token` es ese mismo valor, así que una
+  respuesta que llegue por el webhook no se asocia a nadie.
+- **Sale dentro de la request, a propósito.** Es la excepción a «no se mandan
+  mensajes dentro de la request» (D85): es un mensaje, a un número que escribe
+  quien prueba, para ver cómo llega ya. Lo que justifica la regla —miles de
+  destinatarios, reintentos, no repetirle a nadie— no aplica. Tiene su propio
+  control: **tope por mensaje y por día** (`MENSAJE_PRUEBAS_POR_DIA`, 10; el
+  día es el de Montevideo), contado con el mensaje bloqueado (`for update`)
+  para que dos clics no lo pasen. Solo WhatsApp, permiso `enviar_mensajes`.
+  La plantilla tiene que estar aprobada y un encabezado que el sistema no
+  completa la bloquea; un botón que no lleva a la URL de la encuesta **se
+  avisa** pero no bloquea: probar es justamente ver eso.
+- **El webhook la actualiza** como a un envío (entregado, leído o fallido,
+  solo hacia adelante), por `id_mensaje_meta`.
+
+**Dónde vive (D103 a D105).** `db/boveda/0042_seguimiento_de_mensajes.sql`,
+`functions/panel_api/mensajes.py`, `functions/panel_api/bandeja_whatsapp.py`,
+`functions/panel_api/encuestas.py`, `functions/panel_api/ruteo.py`,
+`web/public/js/api.js`, `web/public/js/paginas/encuestas.js`,
+`web/public/js/paginas/panelistas.js`, `web/public/js/demo.js`. Pruebas:
+`functions/tests/test_spec_consultas_y_seguimiento.py`,
+`functions/tests/test_pantallas_consultas_y_seguimiento.py`.

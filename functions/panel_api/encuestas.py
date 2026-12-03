@@ -1009,11 +1009,16 @@ MOTIVOS_DE_AUDIENCIA = {
 
 def pasos_de_audiencia(conn, encuesta_id):
     """R-AU.2 — cómo se armó la audiencia desde consultas, paso a paso: el
-    más viejo primero, para leerla en el orden en que se hizo."""
+    más viejo primero, para leerla en el orden en que se hizo. R-CON.1 — cada
+    paso con su definición contada en palabras."""
+    from . import descripcion_consulta
+
     obtener(conn, encuesta_id)
     return [{
         "via": f["via"], "modo": f["modo"], "semilla": f["semilla"],
         "definicion": f["definicion"], "pedidas": f["pedidas"],
+        # R-CON.1 — los criterios en palabras; lo que ya no existe, marcado.
+        "descripcion": descripcion_consulta.describir(conn, f["definicion"]),
         "en_la_seleccion": f["en_la_seleccion"], "agregadas": f["agregadas"],
         "excluidas": f["excluidas"],
         "actor": f["actor_email"] or f["actor_uid"] or "sistema",
@@ -1067,22 +1072,40 @@ def _si_no(valor):
 
 def pagina_de_participacion(conn, encuesta_id, pagina=1, por_pagina=None, buscar=None,
                             respondio=None, convocado=None, mensaje_id=None,
-                            recibio=None):
+                            recibio=None, estado_mensaje=None):
     """R-ENC.1 (D90) — la lista de respondentes o de convocatoria, **paginada
     en el servidor**, con búsqueda y filtros.
 
     Una encuesta como la de ANTEL tiene más de mil personas: traerlas todas
     de una vez dejaba la pantalla sin forma de encontrar a nadie. Se busca
     por nombre o identificador (id_persona, correo o id en el origen) y se
-    filtra por respondió, convocado y por un mensaje de la encuesta
-    (`recibio`: lo recibió o no; por defecto, lo recibió). Los conteos de
-    arriba son de toda la encuesta, no de la página.
+    filtra por respondió, convocado y por un mensaje de la encuesta. Los
+    conteos de arriba son de toda la encuesta, no de la página.
+
+    R-SEG.1 (D102) — con un mensaje elegido, `estado_mensaje` filtra por el
+    estado de su **último** envío a cada persona, con selección múltiple
+    (`no_enviado`, `enviado`, `entregado`, `leido`, `fallido`), y cada fila
+    trae ese estado y, si falló, el motivo. `recibio` (sí/no explícitos) sigue
+    para quien lo use: «lo recibió» es tener algún envío recibido de ese
+    mensaje; «no lo recibió», no tener ninguno. Con un mensaje y sin ninguno
+    de los dos, «lo recibió», como antes.
     """
+    from . import mensajes as mod_mensajes
+
     obtener(conn, encuesta_id)
     por_pagina = max(1, min(int(por_pagina or POR_PAGINA_PARTICIPACION), 200))
     pagina = max(1, int(pagina or 1))
     respondio, convocado = _si_no(respondio), _si_no(convocado)
-    recibio = True if recibio in (None, "") else _si_no(recibio)
+    # El error de D102: la pantalla mandaba «si» / «no» y la condición
+    # dependía de que la cadena fuera verdadera. Ahora es un sí o un no
+    # explícito, o nada.
+    recibio = _si_no(recibio)
+    estados = mod_mensajes.normalizar_estados(estado_mensaje)
+    if mensaje_id and not estados and recibio is None:
+        recibio = True
+    if (estados or recibio is not None) and not mensaje_id:
+        raise DatosInvalidos("Para filtrar por el estado de un mensaje, elegí el mensaje.",
+                             {"campo": "mensaje_id"})
     texto = (buscar or "").strip()
     donde = ["pa.encuesta_id = %(encuesta)s"]
     if texto:
@@ -1096,20 +1119,21 @@ def pagina_de_participacion(conn, encuesta_id, pagina=1, por_pagina=None, buscar
     if convocado is not None:
         donde.append("pa.convocado = %(convocado)s")
     if mensaje_id:
-        from . import mensajes
-
-        mensajes.obtener(conn, encuesta_id, int(mensaje_id))
-        negado = "" if recibio else "not "
-        donde.append(f"""{negado}exists (select 1 from envio e
-                                  where e.encuesta_mensaje_id = %(mensaje)s
-                                    and e.id_persona = pa.id_persona
-                                    and e.estado = any(%(recibidos)s))""")
-    from . import mensajes as mod_mensajes
+        mod_mensajes.obtener(conn, encuesta_id, int(mensaje_id))
+        if estados:
+            donde.append(mod_mensajes.condicion_de_estados(estados))
+        elif recibio is not None:
+            negado = "" if recibio is True else "not "
+            donde.append(f"""{negado}exists (select 1 from envio e
+                                      where e.encuesta_mensaje_id = %(mensaje)s
+                                        and e.id_persona = pa.id_persona
+                                        and e.estado = any(%(recibidos)s))""")
 
     parametros = {"encuesta": encuesta_id, "patron": f"%{texto}%", "prefijo": f"{texto}%",
                   "respondio": respondio, "convocado": convocado,
                   "mensaje": int(mensaje_id) if mensaje_id else None,
                   "recibidos": list(mod_mensajes.RECIBIDOS),
+                  **mod_mensajes.parametros_de_estados(estados),
                   "limite": por_pagina, "desde": (pagina - 1) * por_pagina}
     condicion = " and ".join(donde)
     total = db.una(
@@ -1141,12 +1165,18 @@ def pagina_de_participacion(conn, encuesta_id, pagina=1, por_pagina=None, buscar
                                              ids_persona=[i["id_persona"] for i in items])
     for item in items:
         item["mensajes"] = envios.get(item["id_persona"], [])
+        if mensaje_id:
+            # R-SEG.1 — el estado del mensaje elegido y, si falló, por qué.
+            item["estado_mensaje"] = mod_mensajes.estado_de_mensaje(
+                item["mensajes"], int(mensaje_id))
     return {
         "items": items, "total": total, "pagina": pagina, "por_pagina": por_pagina,
         "paginas": max(1, -(-total // por_pagina)),
         "filtros": {"buscar": texto or None, "respondio": respondio,
                     "convocado": convocado, "mensaje_id": parametros["mensaje"],
-                    "recibio": recibio if mensaje_id else None},
+                    "recibio": recibio if mensaje_id else None,
+                    "estado_mensaje": estados if mensaje_id else []},
+        "estados_de_mensaje": mod_mensajes.ESTADOS_DE_SEGUIMIENTO,
         "conteos": conteos(conn, encuesta_id),
     }
 

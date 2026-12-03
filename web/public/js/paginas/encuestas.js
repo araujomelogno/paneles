@@ -430,6 +430,7 @@ async function renderDetalle(main, encuestaId) {
   // deja afuera a quien ya está en la audiencia puesto de antemano.
   $('#agregar-desde-consulta')?.addEventListener('click', () => contexto.irA('consultas', {
     agregarA: { id: encuesta.id, nombre: encuesta.nombre } }));
+  encuestaEnPantalla = encuesta;
   cargarPasosDeAudiencia(encuesta);
   $('#nuevo-mensaje')?.addEventListener('click', () => abrirMensaje(encuesta));
   cargarMensajes(encuesta);
@@ -832,17 +833,55 @@ const esDeCarga = (encuesta) => encuesta.origen === 'carga';
    filtros y la búsqueda se mantienen al cambiar de página; cambiar un filtro
    vuelve a la primera. */
 const filtrosDeParticipacion = {};
+// Los mensajes de cada encuesta, para el filtro y el envío a una persona.
+const mensajesDeEncuesta = {};
+// La encuesta de la ficha abierta: el envío a una persona la recarga al terminar.
+let encuestaEnPantalla = null;
+
+/* R-SEG.1 (D102) — el estado de una persona con un mensaje es el de su
+   **último** envío. «Con error» es un último envío fallido; «No enviado»,
+   ninguno. Las etiquetas son las de `mensajes.ESTADOS_DE_SEGUIMIENTO`. */
+const ESTADOS_DE_SEGUIMIENTO = {
+  no_enviado: 'No enviado', enviado: 'Enviado', entregado: 'Entregado',
+  leido: 'Leído', fallido: 'Con error',
+};
+// Elegir un mensaje sin tocar los estados muestra a quien lo recibió.
+const LO_RECIBIERON = ['enviado', 'entregado', 'leido'];
+const CLASE_DE_SEGUIMIENTO = {
+  no_enviado: '', enviado: 'badge-on', entregado: 'badge-on', leido: 'badge-on',
+  fallido: 'badge-off',
+};
+
+function celdaDeEstadoDeMensaje(p) {
+  const e = p.estado_mensaje;
+  if (!e) return '<td class="small muted">—</td>';
+  return `<td class="small" data-estado-mensaje="${esc(e.estado)}">
+    <span class="badge ${CLASE_DE_SEGUIMIENTO[e.estado] || ''}">${esc(e.etiqueta)}</span>
+    ${e.actualizado_en ? `<div class="td-muted small">${esc(fechaHora(e.actualizado_en))}</div>` : ''}
+    ${e.motivo_etiqueta ? `<div class="small texto-peligro" data-motivo-fallo="${esc(e.motivo)}"
+      title="${esc(e.error || '')}">${esc(e.motivo_etiqueta)}</div>` : ''}</td>`;
+}
 
 async function cargarParticipacion(encuestaId, { respondentes = false, pagina = 1 } = {}) {
   const contenedor = $('#participacion');
   if (!contenedor) return;
   const filtros = filtrosDeParticipacion[encuestaId]
     || (filtrosDeParticipacion[encuestaId] = { buscar: '', respondio: '', convocado: '',
-                                               mensaje_id: '', recibio: 'si' });
-  pintarFiltrosDeParticipacion(encuestaId, filtros, respondentes);
-  const consulta = Object.fromEntries(Object.entries({ ...filtros, pagina })
-    .filter(([clave, v]) => v !== '' && v != null && (clave !== 'recibio' || filtros.mensaje_id)));
-  const salida = await api.encuestas.participacion(encuestaId, consulta);
+                                               mensaje_id: '', estados: [...LO_RECIBIERON] });
+  // Los filtros (y la lista de mensajes que el envío a una persona necesita)
+  // se piden a la par de la página, no antes.
+  const filtrosListos = pintarFiltrosDeParticipacion(encuestaId, filtros, respondentes);
+  const { estados, ...simples } = filtros;
+  const consulta = Object.fromEntries(Object.entries({ ...simples, pagina })
+    .filter(([, v]) => v !== '' && v != null));
+  // R-SEG.1 — sin ninguna casilla marcada, todos los estados: un filtro vacío
+  // no es «nadie».
+  if (filtros.mensaje_id) {
+    consulta.estado_mensaje = (estados.length ? estados
+      : Object.keys(ESTADOS_DE_SEGUIMIENTO)).join(',');
+  }
+  const [salida] = await Promise.all([api.encuestas.participacion(encuestaId, consulta),
+                                      filtrosListos]);
   const { items } = salida;
   const hayFiltros = ['buscar', 'respondio', 'convocado', 'mensaje_id'].some((k) => filtros[k]);
   if (!items.length) {
@@ -864,8 +903,18 @@ async function cargarParticipacion(encuestaId, { respondentes = false, pagina = 
             : '<span class="badge">independiente</span>'}</td>`;
   // Abre la ficha completa de la bóveda: queda registrada como
   // reidentificación, igual que desde Panelistas.
-  const ficha = (p) => `<td class="right"><button class="btn btn-outline btn-sm"
-            data-ficha="${esc(p.id_persona)}">Ver ficha</button></td>`;
+  // R-SEG.3 — mandarle un mensaje a esta persona, con las mismas reglas que
+  // el envío masivo. Solo en la convocatoria y para quien envía.
+  const enviable = !respondentes && puedeEnviarMensajes()
+    && (mensajesDeEncuesta[encuestaId] || []).length;
+  const ficha = (p) => `<td class="right"><div class="toolbar" style="justify-content:flex-end">
+            ${enviable ? `<button class="btn btn-outline btn-sm" data-enviar-a="${esc(p.id_persona)}"
+              >Enviar mensaje</button>` : ''}
+            <button class="btn btn-outline btn-sm"
+            data-ficha="${esc(p.id_persona)}">Ver ficha</button></div></td>`;
+  const conEstado = !!filtros.mensaje_id;
+  const columnaDeEstado = conEstado ? '<th>Estado del mensaje</th>' : '';
+  const estadoDe = (p) => (conEstado ? celdaDeEstadoDeMensaje(p) : '');
   // Los conteos son de toda la encuesta; panelistas e independientes, de la
   // página que se ve.
   const panelistas = items.filter((p) => p.es_panelista).length;
@@ -888,7 +937,7 @@ async function cargarParticipacion(encuestaId, { respondentes = false, pagina = 
   contenedor.innerHTML = respondentes ? `
     <div class="table-wrap"><table>
       <thead><tr><th>Panelista</th><th>Id en el origen</th><th>Panel</th><th>Convocatoria</th>
-        <th>Respondió / cargado</th><th>Mensajes</th><th>Uso semántico</th><th></th></tr></thead>
+        <th>Respondió / cargado</th><th>Mensajes</th>${columnaDeEstado}<th>Uso semántico</th><th></th></tr></thead>
       <tbody>${items.map((p) => `
         <tr data-fila-participacion>${persona(p)}
           ${panel(p)}
@@ -896,13 +945,14 @@ async function cargarParticipacion(encuestaId, { respondentes = false, pagina = 
             : '<span class="badge" title="Respondió sin haber sido convocado desde el sistema">no convocado</span>'}</td>
           <td class="small" data-respondio-en>${fechaCorta(p.respondio_en || p.registrado_en)}</td>
           ${celdaDeMensajes(p)}
+          ${estadoDe(p)}
           ${semantico(p)}
           ${ficha(p)}
         </tr>`).join('')}</tbody></table></div>${pie}`
     : `
     <div class="table-wrap"><table>
       <thead><tr><th>Panelista</th><th>Id en el origen</th><th>Panel</th><th>Convocado</th>
-        <th>Respondió</th><th>Mensajes</th><th>Uso semántico</th><th></th></tr></thead>
+        <th>Respondió</th><th>Mensajes</th>${columnaDeEstado}<th>Uso semántico</th><th></th></tr></thead>
       <tbody>${items.map((p) => `
         <tr data-fila-participacion>${persona(p)}
           ${panel(p)}
@@ -910,11 +960,17 @@ async function cargarParticipacion(encuestaId, { respondentes = false, pagina = 
             : '<span class="badge" title="Respondió sin haber sido convocado">no convocado</span>'}</td>
           <td>${p.respondio ? estado('completa', 'Sí') : estado('no_ficho', 'No')}</td>
           ${celdaDeMensajes(p)}
+          ${estadoDe(p)}
           ${semantico(p)}
           ${ficha(p)}
         </tr>`).join('')}</tbody></table></div>${pie}`;
   contenedor.querySelectorAll('[data-ficha]').forEach((boton) => {
     boton.onclick = () => contexto.irA('panelistas', { idPersona: boton.dataset.ficha });
+  });
+  const porPersona = Object.fromEntries(items.map((p) => [p.id_persona, p]));
+  contenedor.querySelectorAll('[data-enviar-a]').forEach((boton) => {
+    boton.onclick = () => abrirEnvioIndividual(encuestaId, porPersona[boton.dataset.enviarA],
+                                               filtros.mensaje_id);
   });
   contenedor.querySelectorAll('[data-pagina-participacion]').forEach((boton) => {
     boton.onclick = () => cargarParticipacion(encuestaId, {
@@ -929,6 +985,7 @@ async function pintarFiltrosDeParticipacion(encuestaId, filtros, respondentes) {
   caja.dataset.encuesta = String(encuestaId);
   const { items: mensajesDeLaEncuesta } = await api.mensajes.listar(encuestaId)
     .catch(() => ({ items: [] }));
+  mensajesDeEncuesta[encuestaId] = mensajesDeLaEncuesta;
   const opcion = (valor, texto, actual) =>
     `<option value="${valor}" ${String(actual) === String(valor) ? 'selected' : ''}>${texto}</option>`;
   caja.innerHTML = `<div class="toolbar filtros-participacion" style="padding:.6rem 1.5rem 0">
@@ -944,9 +1001,12 @@ async function pintarFiltrosDeParticipacion(encuestaId, filtros, respondentes) {
         ${opcion('', 'Mensaje: todos', filtros.mensaje_id)}
         ${mensajesDeLaEncuesta.map((m) => opcion(m.id, esc(m.nombre), filtros.mensaje_id)).join('')}
         </select>
-        <select class="fselect" id="f-recibio" style="width:auto">
-          ${opcion('si', 'lo recibió', filtros.recibio)}${opcion('no', 'no lo recibió', filtros.recibio)}
-        </select>` : ''}
+        <span class="small" id="f-estados" data-filtro-estados
+          ${filtros.mensaje_id ? '' : 'hidden'}>${Object.entries(ESTADOS_DE_SEGUIMIENTO)
+          .map(([clave, texto]) => `<label class="check small" style="margin-right:.5rem">
+            <input type="checkbox" value="${clave}" data-estado-filtro="${clave}"
+              ${filtros.estados.includes(clave) ? 'checked' : ''} /> ${texto}</label>`).join('')}
+        </span>` : ''}
     </div>`;
   const cambiar = (clave, valor) => {
     filtrosDeParticipacion[encuestaId][clave] = valor;
@@ -959,8 +1019,27 @@ async function pintarFiltrosDeParticipacion(encuestaId, filtros, respondentes) {
   };
   $('#f-respondio', caja).onchange = (e) => cambiar('respondio', e.target.value);
   $('#f-convocado', caja)?.addEventListener('change', (e) => cambiar('convocado', e.target.value));
-  $('#f-mensaje', caja)?.addEventListener('change', (e) => cambiar('mensaje_id', e.target.value));
-  $('#f-recibio', caja)?.addEventListener('change', (e) => cambiar('recibio', e.target.value));
+  $('#f-mensaje', caja)?.addEventListener('change', (e) => {
+    $('#f-estados', caja).hidden = !e.target.value;
+    cambiar('mensaje_id', e.target.value);
+  });
+  $$('[data-estado-filtro]', caja).forEach((casilla) => {
+    casilla.onchange = () => cambiar('estados',
+      $$('[data-estado-filtro]', caja).filter((c) => c.checked).map((c) => c.value));
+  });
+}
+
+/* P1 · R-SEG.1 — un contador de Mensajes lleva a la convocatoria filtrada
+   por ese mensaje y ese estado. */
+function filtrarPorMensaje(encuesta, mensajeId, estados) {
+  filtrosDeParticipacion[encuesta.id] = {
+    ...(filtrosDeParticipacion[encuesta.id] || { buscar: '', respondio: '', convocado: '' }),
+    mensaje_id: String(mensajeId), estados,
+  };
+  const caja = $('#filtros-participacion');
+  if (caja) delete caja.dataset.encuesta;     // se vuelven a pintar con lo elegido
+  cargarParticipacion(encuesta.id, { respondentes: esDeCarga(encuesta) });
+  $('#titulo-participacion')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 /* R-AU.2 — cómo se armó la audiencia desde consultas, paso a paso: quién,
@@ -979,8 +1058,10 @@ async function cargarPasosDeAudiencia(encuesta) {
       <div class="table-wrap"><table id="tabla-pasos-audiencia">
         <thead><tr><th>Cuándo</th><th>Quién</th><th>Cómo</th><th>Semilla</th>
           <th class="num">En la selección</th><th class="num">Entraron</th><th>Afuera</th></tr></thead>
-        <tbody>${items.map((p) => `<tr>
-          <td class="small">${esc(fechaHora(p.creado_en))}</td>
+        <tbody>${items.map((p, i) => `<tr data-paso="${i}">
+          <td class="small"><button type="button" class="btn-link" data-desplegar-paso="${i}"
+            aria-expanded="false" title="Ver los criterios">▸</button>
+            ${esc(fechaHora(p.creado_en))}</td>
           <td class="small">${esc(p.actor)}</td>
           <td class="small">${esc(MODO_DE_SELECCION[p.modo] || p.modo)}${p.via === 'crear_desde_consulta'
             ? ' · al crearla' : ''}</td>
@@ -989,7 +1070,44 @@ async function cargarPasosDeAudiencia(encuesta) {
           <td class="num">${p.agregadas}</td>
           <td class="small">${Object.entries(p.excluidas || {}).filter(([, n]) => n)
             .map(([m, n]) => `${n} ${esc(m.replaceAll('_', ' '))}`).join(' · ') || '—'}</td>
-        </tr>`).join('')}</tbody></table></div></div>`;
+        </tr>
+        <tr data-detalle-paso="${i}" hidden><td colspan="7">${detalleDePaso(p, i)}</td></tr>`)
+          .join('')}</tbody></table></div></div>`;
+  $$('[data-desplegar-paso]', caja).forEach((boton) => {
+    boton.onclick = () => {
+      const detalle = $(`[data-detalle-paso="${boton.dataset.desplegarPaso}"]`, caja);
+      detalle.hidden = !detalle.hidden;
+      boton.textContent = detalle.hidden ? '▸' : '▾';
+      boton.setAttribute('aria-expanded', String(!detalle.hidden));
+    };
+  });
+  $$('[data-revisar-consulta]', caja).forEach((boton) => {
+    const paso = items[Number(boton.dataset.revisarConsulta)];
+    boton.onclick = () => contexto.irA('consultas', { revisar: {
+      definicion: { ...paso.definicion, semilla: paso.semilla || paso.definicion?.semilla },
+      encuesta: encuesta.nombre, fecha: fechaHora(paso.creado_en),
+      vigente: paso.descripcion?.vigente } });
+  });
+}
+
+/* R-CON.1 (D102) — lo que pidió el paso, en palabras: criterios, panel,
+   modo, semilla, cuántas se pidieron y cuántas entraron. Lo que nombra algo
+   que ya no existe se muestra como se guardó y se marca. */
+function detalleDePaso(p, indice) {
+  const d = p.descripcion || { criterios: [] };
+  const linea = (c) => `<li ${c.vigente ? '' : 'data-no-vigente class="texto-peligro"'}
+      data-criterio-legible>${esc(c.texto)}${c.vigente ? ''
+      : ` <span class="badge badge-off" title="${esc(c.motivo || '')}">ya no existe</span>
+        <span class="small">${esc(c.motivo || '')}</span>`}</li>`;
+  return `<div class="small" data-detalle-de-paso>
+    <ul style="margin:.2rem 0 .4rem">${d.criterios.length ? d.criterios.map(linea).join('')
+      : '<li>Sin criterios: todo el universo.</li>'}${d.panel ? linea(d.panel) : ''}</ul>
+    <div class="muted">${esc(MODO_DE_SELECCION[p.modo] || p.modo || '—')}
+      ${p.semilla ? ` · semilla <span class="mono">${esc(p.semilla)}</span>` : ''}
+      · pedidas ${p.pedidas ?? '—'} · entraron ${p.agregadas}</div>
+    ${p.definicion ? `<button type="button" class="btn btn-outline btn-sm" style="margin-top:.4rem"
+      data-revisar-consulta="${indice}">Revisar consulta</button>` : ''}
+  </div>`;
 }
 
 async function convocar(encuestaId) {
@@ -3766,6 +3884,25 @@ const ESTADO_DE_ENVIO = {
 };
 const puedeEnviarMensajes = () => ['admin', 'operaciones'].includes(contexto.actor?.rol);
 
+/* P1 — un contador de la tabla de mensajes es un botón: lleva a la
+   convocatoria filtrada por ese mensaje y esos estados. */
+function contador(m, campo, estados) {
+  const n = m[campo] || 0;
+  if (!n) return String(n);
+  return `<button type="button" class="btn-link" data-contador="${campo}" data-mensaje="${m.id}"
+    data-estados="${estados.join(',')}" title="Ver a quiénes en la convocatoria">${n}</button>`;
+}
+
+function porEstado(m) {
+  const conteos = m.por_estado || {};
+  const partes = ['enviado', 'entregado', 'leido']
+    .filter((e) => conteos[e])
+    .map((e) => `<button type="button" class="btn-link" data-contador="${e}" data-mensaje="${m.id}"
+      data-estados="${e}">${conteos[e]} ${esc(ESTADOS_DE_SEGUIMIENTO[e].toLowerCase())}</button>`);
+  return partes.length ? `<div class="td-muted small" data-por-estado>${partes.join(' · ')}</div>`
+    : '';
+}
+
 async function cargarMensajes(encuesta) {
   const contenedor = $('#mensajes');
   if (!contenedor) return;
@@ -3789,12 +3926,18 @@ async function cargarMensajes(encuesta) {
             ? ' <span class="badge badge-user" data-mensaje-flow>Flow</span>' : ''}
           <div class="td-muted small mono">${esc(m.canal === 'correo' ? m.asunto
             : `${m.plantilla} · ${m.plantilla_idioma || ''}`)}</div></td>
-        <td class="num">${m.recibieron}</td>
-        <td class="num">${m.fallidos}</td>
-        <td class="small">${m.ultimo_envio ? esc(fechaHora(m.ultimo_envio)) : '—'}</td>
+        <td class="num">${contador(m, 'recibieron', LO_RECIBIERON)}</td>
+        <td class="num">${contador(m, 'fallidos', ['fallido'])}</td>
+        <td class="small">${m.ultimo_envio ? esc(fechaHora(m.ultimo_envio)) : '—'}
+          ${porEstado(m)}</td>
         <td class="right"><div class="toolbar" style="justify-content:flex-end">
           ${puedeEnviarMensajes() ? `<button class="btn btn-orange btn-sm" data-enviar-mensaje="${m.id}"
             ${enviable ? '' : 'disabled title="La encuesta no está en campo"'}>Enviar…</button>` : ''}
+          ${puedeEnviarMensajes() && m.canal === 'whatsapp' ? `<button class="btn btn-outline btn-sm"
+            data-prueba-mensaje="${m.id}" title="A un número de prueba: no es un panelista y no cuenta"
+            >Enviar prueba</button>` : ''}
+          ${m.recibieron || m.fallidos ? `<button class="btn btn-outline btn-sm"
+            data-lanzamientos="${m.id}">Envíos</button>` : ''}
           ${puedeEditarEstudio() ? `<button class="btn btn-outline btn-sm" data-editar-mensaje="${m.id}">Editar</button>` : ''}
           ${puedeEditarEstudio() && !m.recibieron && !m.fallidos
             ? `<button class="btn btn-outline btn-sm texto-peligro" data-borrar-mensaje="${m.id}">Borrar</button>` : ''}
@@ -3805,6 +3948,17 @@ async function cargarMensajes(encuesta) {
   const porId = Object.fromEntries(items.map((m) => [String(m.id), m]));
   $$('[data-enviar-mensaje]', contenedor).forEach((b) => {
     b.onclick = () => abrirEnvioDeMensaje(encuesta, porId[b.dataset.enviarMensaje]);
+  });
+  // P1 — cada contador lleva a la convocatoria filtrada por ese estado.
+  $$('[data-contador]', contenedor).forEach((b) => {
+    b.onclick = () => filtrarPorMensaje(encuesta, b.dataset.mensaje,
+                                        b.dataset.estados.split(','));
+  });
+  $$('[data-lanzamientos]', contenedor).forEach((b) => {
+    b.onclick = () => abrirLanzamientos(encuesta, porId[b.dataset.lanzamientos]);
+  });
+  $$('[data-prueba-mensaje]', contenedor).forEach((b) => {
+    b.onclick = () => abrirPrueba(encuesta, porId[b.dataset.pruebaMensaje]);
   });
   $$('[data-editar-mensaje]', contenedor).forEach((b) => {
     b.onclick = () => abrirMensaje(encuesta, porId[b.dataset.editarMensaje]);
@@ -4239,6 +4393,306 @@ async function seguirEnvio(trabajoId, mensaje, alTerminar) {
     avance.cerrar();
     toast(error.message, 'err');
   }
+}
+
+/* R-SEG.3 (D103) — mandarle un mensaje a una persona de la convocatoria. Es
+   el mismo envío que el masivo (vía diferida, mismas reglas, queda en
+   `envio` con su trabajo marcado como individual) y la previa sale de la
+   misma ruta. Si ya lo recibió, se dice cuándo y en qué estado, y reenviar
+   es una casilla: adentro de un modal, un `confirmar()` lo cerraría. */
+async function abrirEnvioIndividual(encuestaId, persona, mensajeId) {
+  const lista = mensajesDeEncuesta[encuestaId] || [];
+  if (!lista.length) return null;
+  const inicial = String(mensajeId || lista[0].id);
+  const recargar = () => (encuestaEnPantalla?.id === encuestaId
+    ? recargarConvocatoria(encuestaEnPantalla) : cargarParticipacion(encuestaId));
+  const mensajeElegido = (c) => lista.find((m) => String(m.id) === $('#individual-mensaje', c).value);
+  const caja = modal({
+    titulo: `Enviar mensaje · ${persona.nombre || 'Sin nombre'}`,
+    ancho: '600px',
+    cuerpo: `
+      <div id="individual-alerta"></div>
+      <div class="form-group"><label>Mensaje</label>
+        <select class="fselect" id="individual-mensaje">
+          ${lista.map((m) => `<option value="${m.id}" ${String(m.id) === inicial ? 'selected' : ''}
+            >${esc(m.nombre)} · ${esc(ETIQUETA_DE_CANAL[m.canal] || m.canal)}</option>`).join('')}
+        </select>
+        <div class="field-hint">Valen las mismas reglas que en el envío a todos: encuesta en
+          campo, lista negra, consentimiento, canal aceptado y contacto válido.</div></div>
+      <div id="individual-previa">${cargando('10vh')}</div>
+      <div id="individual-reenvio"></div>`,
+    acciones: [
+      { texto: 'Cancelar', clase: 'btn-outline', onClick: cerrarModal },
+      { texto: 'Enviar', clase: 'btn-orange', onClick: async (c) => {
+          const mensaje = mensajeElegido(c);
+          const enCurso = bloquearModal(c);
+          try {
+            const salida = await api.mensajes.enviarIndividual(
+              encuestaId, mensaje.id, persona.id_persona, !!$('#confirmar-reenvio', c)?.checked);
+            enCurso.soltar();
+            cerrarModal();
+            toast(`Envío a ${persona.nombre || 'la persona'} encolado.`, 'ok');
+            seguirEnvio(salida.trabajo_id, mensaje, recargar);
+          } catch (error) {
+            enCurso.soltar();
+            if (error.status === 409 && error.detalle?.trabajo_id) {
+              cerrarModal();
+              toast('Ya hay un envío de este mensaje en curso: se sigue abajo.', 'warn');
+              seguirEnvio(error.detalle.trabajo_id, mensaje, recargar);
+              return;
+            }
+            $('#individual-alerta', c).innerHTML = alerta(error.message);
+          }
+        } },
+    ],
+  });
+  const boton = $('.modal-foot .btn-orange', caja);
+  let previa = null;
+  const habilitar = () => {
+    const reenvio = $('#confirmar-reenvio', caja);
+    boton.disabled = !previa || !previa.puede_enviar || !previa.recibiran
+      || !!previa.envio_en_curso || (reenvio && !reenvio.checked);
+  };
+  const pintar = async () => {
+    previa = null;
+    habilitar();
+    $('#individual-previa', caja).innerHTML = cargando('10vh');
+    $('#individual-reenvio', caja).innerHTML = '';
+    try {
+      previa = await api.mensajes.previaIndividual(encuestaId, $('#individual-mensaje', caja).value,
+                                                   persona.id_persona);
+      $('#individual-previa', caja).innerHTML = previa.recibiran ? pintarPrevia(previa)
+        : `<div class="alert alert-warn" data-no-le-llega>No se le puede enviar: ${esc(
+          Object.keys(previa.excluidos || {}).map((m) => (previa.etiquetas || {})[m] || m)
+            .concat(previa.motivos || []).join(' · ') || 'no está en el público.')}</div>`;
+      const ya = previa.ya_recibio;
+      if (ya && previa.recibiran) {
+        $('#individual-reenvio', caja).innerHTML = `<label class="check small" data-ya-recibio>
+          <input type="checkbox" id="confirmar-reenvio" />
+          Ya lo recibió el ${esc(fechaHora(ya.enviado_en))} (${esc(ya.estado_etiqueta)}).
+          Enviárselo de nuevo.</label>`;
+        $('#confirmar-reenvio', caja).onchange = habilitar;
+      }
+      boton.textContent = ya ? 'Enviar de nuevo' : 'Enviar';
+    } catch (error) {
+      $('#individual-previa', caja).innerHTML = alerta(error.message);
+    }
+    habilitar();
+  };
+  $('#individual-mensaje', caja).onchange = pintar;
+  await pintar();
+  return caja;
+}
+
+/* R-SEG.2 (D104) — los lanzamientos de un mensaje: cuándo, quién, a qué
+   público, cuántos destinatarios y cuántos en cada estado. Cada uno abre
+   sus destinatarios. */
+async function abrirLanzamientos(encuesta, mensaje) {
+  const caja = modal({
+    titulo: `Envíos · ${mensaje.nombre}`,
+    ancho: '920px',
+    cuerpo: `<div id="lanzamientos">${cargando('16vh')}</div>`,
+    acciones: [{ texto: 'Cerrar', clase: 'btn-outline', onClick: cerrarModal }],
+  });
+  const cuerpo = $('#lanzamientos', caja);
+  let items = [];
+  try {
+    ({ items } = await api.mensajes.lanzamientos(encuesta.id, mensaje.id));
+  } catch (error) {
+    cuerpo.innerHTML = alerta(error.message);
+    return caja;
+  }
+  const lista = () => {
+    cuerpo.innerHTML = items.length ? `<div class="table-wrap"><table id="tabla-lanzamientos">
+        <thead><tr><th>Cuándo</th><th>Quién</th><th>Público</th>
+          <th class="num">Destinatarios</th>
+          ${['enviado', 'entregado', 'leido', 'fallido'].map((e) =>
+            `<th class="num">${ESTADOS_DE_SEGUIMIENTO[e]}</th>`).join('')}<th></th></tr></thead>
+        <tbody>${items.map((l) => `<tr data-lanzamiento="${esc(l.trabajo_id)}">
+          <td class="small">${l.creado_en ? esc(fechaHora(l.creado_en)) : 'Antes del seguimiento'}</td>
+          <td class="small">${esc(l.lanzado_por || '—')}</td>
+          <td class="small">${esc(l.publico_etiqueta || l.publico || '—')}${l.individual
+            ? ' <span class="badge" data-individual>individual</span>' : ''}</td>
+          <td class="num">${l.destinatarios}</td>
+          ${['enviado', 'entregado', 'leido', 'fallido'].map((e) =>
+            `<td class="num" data-cuenta="${e}">${(l.por_estado || {})[e] || 0}</td>`).join('')}
+          <td class="right"><button class="btn btn-outline btn-sm"
+            data-ver-lanzamiento="${esc(l.trabajo_id)}">Destinatarios</button></td>
+        </tr>`).join('')}</tbody></table></div>`
+      : '<p class="small muted">Este mensaje todavía no se envió.</p>';
+    $$('[data-ver-lanzamiento]', cuerpo).forEach((b) => {
+      b.onclick = () => destinatarios(items.find((l) => String(l.trabajo_id)
+        === b.dataset.verLanzamiento));
+    });
+  };
+  // Los destinatarios de un lanzamiento, con filtros por estado, búsqueda y
+  // los fallidos agrupados por motivo.
+  const filtro = { estados: [], buscar: '', pagina: 1 };
+  const destinatarios = async (lanzamiento) => {
+    const consulta = { pagina: filtro.pagina };
+    if (filtro.estados.length) consulta.estado = filtro.estados.join(',');
+    if (filtro.buscar) consulta.buscar = filtro.buscar;
+    let salida;
+    try {
+      salida = await api.mensajes.destinatarios(encuesta.id, mensaje.id,
+                                                lanzamiento.trabajo_id, consulta);
+    } catch (error) {
+      cuerpo.innerHTML = alerta(error.message);
+      return;
+    }
+    const estadosDeEnvio = Object.entries(ESTADOS_DE_SEGUIMIENTO).filter(([e]) => e !== 'no_enviado');
+    cuerpo.innerHTML = `
+      <div class="toolbar" style="margin-bottom:.6rem">
+        <button class="btn btn-outline btn-sm" data-volver-lanzamientos>‹ Todos los envíos</button>
+        <span class="small muted">${lanzamiento.creado_en
+          ? esc(fechaHora(lanzamiento.creado_en)) : 'Antes del seguimiento'} ·
+          ${esc(lanzamiento.publico_etiqueta || lanzamiento.publico || '')} ·
+          ${lanzamiento.destinatarios} destinatario(s)</span>
+        ${puedeEnviarMensajes() ? '<button class="btn btn-outline btn-sm" data-csv-destinatarios>Exportar CSV</button>' : ''}
+      </div>
+      <div class="toolbar" style="margin-bottom:.6rem">
+        <input type="search" class="finput" id="buscar-destinatario" style="max-width:240px"
+          placeholder="Buscar por nombre o celular" value="${esc(filtro.buscar)}" />
+        ${estadosDeEnvio.map(([e, texto]) => `<label class="check small">
+          <input type="checkbox" data-estado-destinatario="${e}"
+            ${filtro.estados.includes(e) ? 'checked' : ''} /> ${texto}
+          (${(salida.por_estado || {})[e] || 0})</label>`).join('')}
+      </div>
+      ${(salida.fallidos_por_motivo || []).length ? `<div class="small" data-fallidos-por-motivo
+        style="margin-bottom:.6rem"><strong>Por qué fallaron.</strong><ul>${
+        salida.fallidos_por_motivo.map((g) => `<li data-motivo="${esc(g.motivo)}">${g.personas} —
+          ${esc(g.etiqueta)}</li>`).join('')}</ul></div>` : ''}
+      ${salida.celular_completo ? '' : `<p class="small muted" data-celular-enmascarado>Los
+        celulares van enmascarados: completos los ve quien ve los datos de contacto en la
+        ficha.</p>`}
+      ${salida.items.length ? `<div class="table-wrap"><table id="tabla-destinatarios">
+        <thead><tr><th>Panelista</th><th>${mensaje.canal === 'correo' ? 'Correo' : 'Celular'}</th>
+          <th>Estado</th><th>Último cambio</th><th>Motivo</th></tr></thead>
+        <tbody>${salida.items.map((d) => `<tr data-destinatario="${esc(d.id_persona)}">
+          <td class="td-strong">${esc(d.nombre || 'Sin nombre')}</td>
+          <td class="mono small">${esc(d.contacto || '—')}</td>
+          <td><span class="badge ${CLASE_DE_SEGUIMIENTO[d.estado] || ''}"
+            data-estado="${esc(d.estado)}">${esc(d.estado_etiqueta)}</span></td>
+          <td class="small">${esc(fechaHora(d.actualizado_en))}</td>
+          <td class="small" title="${esc(d.error || '')}">${esc(d.motivo_etiqueta || '—')}</td>
+        </tr>`).join('')}</tbody></table></div>
+        <div class="paginacion"><span class="p-info small muted">Página ${salida.pagina} de
+          ${salida.paginas} · ${salida.total} destinatario(s)</span>
+          <div class="toolbar">
+            <button class="btn btn-outline btn-sm" data-pagina-destinatarios="${salida.pagina - 1}"
+              ${salida.pagina <= 1 ? 'disabled' : ''}>‹ Anterior</button>
+            <button class="btn btn-outline btn-sm" data-pagina-destinatarios="${salida.pagina + 1}"
+              ${salida.pagina >= salida.paginas ? 'disabled' : ''}>Siguiente ›</button></div></div>`
+        : '<p class="small muted">Nadie cumple la búsqueda o los filtros.</p>'}`;
+    $('[data-volver-lanzamientos]', cuerpo).onclick = () => {
+      Object.assign(filtro, { estados: [], buscar: '', pagina: 1 });
+      lista();
+    };
+    let espera = null;
+    $('#buscar-destinatario', cuerpo).oninput = (e) => {
+      clearTimeout(espera);
+      espera = setTimeout(() => {
+        Object.assign(filtro, { buscar: e.target.value.trim(), pagina: 1 });
+        destinatarios(lanzamiento);
+      }, 300);
+    };
+    $$('[data-estado-destinatario]', cuerpo).forEach((c) => {
+      c.onchange = () => {
+        filtro.estados = $$('[data-estado-destinatario]', cuerpo).filter((x) => x.checked)
+          .map((x) => x.dataset.estadoDestinatario);
+        filtro.pagina = 1;
+        destinatarios(lanzamiento);
+      };
+    });
+    $$('[data-pagina-destinatarios]', cuerpo).forEach((b) => {
+      b.onclick = () => { filtro.pagina = Number(b.dataset.paginaDestinatarios); destinatarios(lanzamiento); };
+    });
+    $('[data-csv-destinatarios]', cuerpo)?.addEventListener('click', async () => {
+      try {
+        const csv = await api.mensajes.csvDestinatarios(encuesta.id, mensaje.id,
+          lanzamiento.trabajo_id, { estado: filtro.estados, buscar: filtro.buscar || undefined });
+        descargarCsv(csv.nombre, csv.csv);
+        toast(`CSV con ${csv.filas} destinatario(s). La exportación quedó registrada.`, 'ok');
+      } catch (error) {
+        toast(error.message, 'err');
+      }
+    });
+  };
+  lista();
+  return caja;
+}
+
+/* R-SEG.4 (D105) — mandar el mensaje a un número de prueba para ver cómo
+   llega. No es una persona: no crea participación ni convocatoria, no
+   cuenta en los contadores y el botón lleva un valor fijo de prueba, nunca
+   un id_persona. Tiene un tope por mensaje y por día. */
+async function abrirPrueba(encuesta, mensaje) {
+  const caja = modal({
+    titulo: `Enviar prueba · ${mensaje.nombre}`,
+    ancho: '640px',
+    cuerpo: `
+      <div id="prueba-alerta"></div>
+      <div class="form-row">
+        <div class="form-group"><label>Número de WhatsApp</label>
+          <input type="tel" name="celular" id="prueba-celular" placeholder="099 123 456 o +598…" /></div>
+        <div class="form-group"><label>Nombre (opcional)</label>
+          <input type="text" name="nombre" id="prueba-nombre"
+            placeholder="Lo que va en el nombre del panelista" /></div>
+      </div>
+      <p class="small muted">No es un panelista: no queda en la convocatoria ni en los
+        contadores, y el botón lleva <span class="mono">prueba</span> en lugar del
+        identificador de una persona.</p>
+      <div id="pruebas-recientes">${cargando('8vh')}</div>`,
+    acciones: [
+      { texto: 'Cerrar', clase: 'btn-outline', onClick: cerrarModal },
+      { texto: 'Enviar prueba', clase: 'btn-orange', onClick: async (c) => {
+          const celular = $('#prueba-celular', c).value.trim();
+          if (!celular) {
+            $('#prueba-alerta', c).innerHTML = alerta('Escribí el número al que mandar la prueba.');
+            return;
+          }
+          const enCurso = bloquearModal(c);
+          try {
+            const salida = await api.mensajes.enviarPrueba(encuesta.id, mensaje.id, celular,
+                                                           $('#prueba-nombre', c).value.trim() || undefined);
+            enCurso.soltar();
+            $('#prueba-alerta', c).innerHTML = (salida.estado === 'fallido'
+              ? alerta(`Meta no lo aceptó: ${salida.motivo_etiqueta || salida.error || ''}`)
+              : alerta(`Prueba enviada a ${salida.celular}.`, 'success'))
+              + (salida.avisos || []).map((a) => alerta(a, 'warn')).join('');
+          } catch (error) {
+            enCurso.soltar();
+            $('#prueba-alerta', c).innerHTML = alerta(error.message);
+          }
+          await recientes();
+        } },
+    ],
+  });
+  const boton = $('.modal-foot .btn-orange', caja);
+  const recientes = async () => {
+    try {
+      const salida = await api.mensajes.pruebas(encuesta.id, mensaje.id);
+      boton.disabled = !salida.restantes_hoy;
+      $('#pruebas-recientes', caja).innerHTML = `
+        <p class="small" data-restantes-hoy="${salida.restantes_hoy}">Quedan
+          <strong>${salida.restantes_hoy}</strong> de ${salida.tope_diario} pruebas hoy para este
+          mensaje.</p>
+        ${salida.items.length ? `<div class="table-wrap"><table id="tabla-pruebas">
+          <thead><tr><th>Cuándo</th><th>Número</th><th>Quién</th><th>Estado</th></tr></thead>
+          <tbody>${salida.items.map((p) => `<tr>
+            <td class="small">${esc(fechaHora(p.enviado_en))}</td>
+            <td class="mono small">${esc(p.celular)}</td>
+            <td class="small">${esc(p.actor || '—')}</td>
+            <td class="small"><span class="badge ${CLASE_DE_SEGUIMIENTO[p.estado === 'aceptado'
+              ? 'enviado' : p.estado] || ''}">${esc(p.estado_etiqueta)}</span>${p.motivo_etiqueta
+              ? `<div class="texto-peligro">${esc(p.motivo_etiqueta)}</div>` : ''}</td>
+          </tr>`).join('')}</tbody></table></div>` : ''}`;
+    } catch (error) {
+      $('#pruebas-recientes', caja).innerHTML = alerta(error.message);
+    }
+  };
+  await recientes();
+  return caja;
 }
 
 /* R-CF.6 / R-CF.7 — los mensajes de cada panelista en la convocatoria. */

@@ -372,14 +372,37 @@ def _guardar_estado(conn, estado):
              values (%s, %s, %s, %s)
         on conflict (id_mensaje_meta, estado) do nothing
     """, (id_meta, crudo, _momento(estado.get("timestamp")), error))
+    # R-SEG.2 (D104) — el código, para agrupar los fallidos por motivo.
+    codigo = next((str(e.get("code")) for e in errores
+                   if isinstance(e, dict) and e.get("code") not in (None, "")), None)
     nuevo = ESTADOS_DE_META.get(crudo)
     if nuevo:
-        db.ejecutar(conn, """
-            update envio set estado = %s, actualizado_en = now(),
-                   error = case when %s = 'fallido' then coalesce(%s, error) else error end
-             where id_mensaje_meta = %s and estado = any(%s)
-        """, (nuevo, nuevo, error, id_meta, list(ESTADOS_PREVIOS[nuevo])))
+        for tabla in ("envio", "envio_prueba"):
+            # R-SEG.4 — los envíos de prueba siguen las mismas reglas: solo
+            # hacia adelante. Un id de Meta está en una tabla o en la otra.
+            actualizados = db.todas(conn, f"""
+                update {tabla} set estado = %s, actualizado_en = now(),
+                       error = case when %s = 'fallido' then coalesce(%s, error) else error end,
+                       error_codigo = case when %s = 'fallido' then coalesce(%s, error_codigo)
+                                           else error_codigo end
+                 where id_mensaje_meta = %s and estado = any(%s)
+                returning *
+            """, (nuevo, nuevo, error, nuevo, codigo, id_meta, list(ESTADOS_PREVIOS[nuevo])))
+            if tabla == "envio":
+                _marca_sin_whatsapp(conn, actualizados, nuevo, codigo)
     return nuevos
+
+
+def _marca_sin_whatsapp(conn, envios, nuevo, codigo):
+    """P1 (D104) — un `failed` con 131026 marca el número sin WhatsApp; una
+    entrega o una lectura desmiente la marca."""
+    from . import mensajes
+
+    for envio in envios:
+        if nuevo == "fallido":
+            mensajes.marcar_sin_whatsapp(conn, envio["id_persona"], codigo, envio["id"])
+        else:
+            mensajes.desmarcar_sin_whatsapp(conn, envio["id_persona"])
 
 
 # ════════════════════════════════════════════════════════════════════

@@ -684,3 +684,7 @@ tr.en-lista-negra td { background: var(--red-light); }
 
 /* R-PAR.2 (D96) — un campo obligatorio del formulario del estudio. */
 .obligatorio { color: var(--orange); font-weight: 700; margin-left: .15rem; }
+
+/* R-CON.3 (D102) — una categoría de la muestra que se aparta del segmento más
+   que el umbral. */
+tr.fila-alerta td { background: var(--amber-light); }

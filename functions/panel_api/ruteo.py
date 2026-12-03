@@ -299,6 +299,9 @@ def ficha_panelista(ctx, actor, params, cuerpo, consulta):
     ficha["cargas"] = cargas.cargas_de_persona(
         ctx.boveda, params["id_persona"],
         incluir_especiales=actor.puede("tematicas_especiales"))
+    # P1 (D104) — Meta informó que su número actual no tiene WhatsApp: los
+    # envíos por WhatsApp la dejan afuera con ese motivo.
+    ficha["sin_whatsapp"] = mensajes.sin_whatsapp_de(ctx.boveda, params["id_persona"])
     auditoria.registrar_reidentificacion(
         ctx.boveda, [params["id_persona"]], actor=actor, motivo="ficha",
         contexto={"ruta": "GET /panelistas/{id_persona}"},
@@ -996,19 +999,21 @@ def convocar(ctx, actor, params, cuerpo, consulta):
     return 200, resultado
 
 
-@ruta("GET", "/encuestas/<encuesta_id>/participacion", "leer", requisito="R-ENC.1")
+@ruta("GET", "/encuestas/<encuesta_id>/participacion", "leer", requisito="R-ENC.1, R-SEG.1")
 def ver_participacion(ctx, actor, params, cuerpo, consulta):
     """R-ENC.1 — la lista de respondentes o de convocatoria, de a 50,
     paginada en el servidor: `pagina`, `buscar` (nombre o identificador),
-    `respondio`, `convocado` (sí/no) y `mensaje_id` con `recibio` (sí/no).
-    Cada panelista trae los mensajes que se le enviaron (R-CF.6)."""
+    `respondio`, `convocado` (sí/no) y `mensaje_id` con `estado_mensaje`
+    (R-SEG.1: `no_enviado,enviado,entregado,leido,fallido`, por el último
+    envío) o `recibio` (sí/no). Cada panelista trae los mensajes que se le
+    enviaron (R-CF.6) y, con un mensaje elegido, su estado."""
     return 200, encuestas.pagina_de_participacion(
         ctx.boveda, _entero(params["encuesta_id"]),
         pagina=_entero(consulta.get("pagina"), 1),
         por_pagina=_entero(consulta.get("por_pagina")),
         buscar=consulta.get("buscar"), respondio=consulta.get("respondio"),
         convocado=consulta.get("convocado"), mensaje_id=_entero(consulta.get("mensaje_id")),
-        recibio=consulta.get("recibio"))
+        recibio=consulta.get("recibio"), estado_mensaje=consulta.get("estado_mensaje"))
 
 
 # ── D85 · Los mensajes de la encuesta (R-CF.4 a R-CF.8) ──────────────
@@ -1059,17 +1064,85 @@ def borrar_mensaje(ctx, actor, params, cuerpo, consulta):
 
 
 @ruta("POST", "/encuestas/<encuesta_id>/mensajes/<mensaje_id>/envio", "enviar_mensajes",
-      requisito="R-CF.5, R-CF.6")
+      requisito="R-CF.5, R-CF.6, R-SEG.3")
 def enviar_mensaje(ctx, actor, params, cuerpo, consulta):
     """Envía el mensaje a un público (`todos`, `no_enviado`,
     `no_contestaron`, `respondieron`). Con `solo_revisar`, la vista previa:
     a cuántos les llega y quiénes quedan afuera, por motivo. Sin él, lo
-    encola en lotes (`202`) y la pantalla sigue el avance."""
+    encola en lotes (`202`) y la pantalla sigue el avance.
+
+    R-SEG.3 — `publico: individual` con `id_persona` es el envío a una
+    persona de la convocatoria, con las mismas reglas. Si ya lo recibió,
+    enviar exige `confirmar_reenvio`."""
     cuerpo = cuerpo or {}
     return mensajes.lanzar(
         ctx.boveda, _entero(params["encuesta_id"]), _entero(params["mensaje_id"]),
         cuerpo.get("publico") or mensajes.NO_ENVIADO, actor=actor,
-        solo_revisar=_revision_pedida(cuerpo), encolador=ctx.encolador)
+        solo_revisar=_revision_pedida(cuerpo), encolador=ctx.encolador,
+        id_persona=cuerpo.get("id_persona"),
+        confirmar_reenvio=cuerpo.get("confirmar_reenvio") is True)
+
+
+# ── D104 · R-SEG.2 · La vista por envío ──────────────────────────────
+
+@ruta("GET", "/encuestas/<encuesta_id>/mensajes/<mensaje_id>/lanzamientos", "leer",
+      requisito="R-SEG.2")
+def ver_lanzamientos(ctx, actor, params, cuerpo, consulta):
+    """Cada lanzamiento del mensaje: cuándo, quién, a qué público, cuántos
+    destinatarios y cuántos en cada estado."""
+    return 200, {"items": mensajes.lanzamientos(
+        ctx.boveda, _entero(params["encuesta_id"]), _entero(params["mensaje_id"])),
+        "estados": mensajes.ESTADOS_DE_SEGUIMIENTO}
+
+
+@ruta("GET", "/encuestas/<encuesta_id>/mensajes/<mensaje_id>/lanzamientos/<trabajo_id>",
+      "leer", requisito="R-SEG.2")
+def ver_destinatarios(ctx, actor, params, cuerpo, consulta):
+    """Los destinatarios de un lanzamiento, con su estado y el motivo de los
+    fallidos, agrupados por motivo. `estado` (lista), `buscar` (nombre o
+    celular) y `pagina`. El celular completo lo ve quien ve el contacto en la
+    ficha (`reidentificar`); el resto, enmascarado."""
+    return 200, mensajes.destinatarios(
+        ctx.boveda, _entero(params["encuesta_id"]), _entero(params["mensaje_id"]),
+        params["trabajo_id"], estados=consulta.get("estado"), buscar=consulta.get("buscar"),
+        pagina=_entero(consulta.get("pagina"), 1),
+        por_pagina=_entero(consulta.get("por_pagina")),
+        celular_completo=actor.puede("reidentificar"))
+
+
+@ruta("POST", "/encuestas/<encuesta_id>/mensajes/<mensaje_id>/lanzamientos/<trabajo_id>/csv",
+      "enviar_mensajes", requisito="R-SEG.2")
+def exportar_destinatarios(ctx, actor, params, cuerpo, consulta):
+    """El CSV de los destinatarios con el filtro que se ve. Lleva celulares:
+    queda registrado en `envio_exportacion`."""
+    cuerpo = cuerpo or {}
+    salida = mensajes.exportar_destinatarios(
+        ctx.boveda, _entero(params["encuesta_id"]), _entero(params["mensaje_id"]),
+        params["trabajo_id"], estados=cuerpo.get("estado"), buscar=cuerpo.get("buscar"),
+        celular_completo=actor.puede("reidentificar"), actor=actor)
+    ctx.boveda.commit()
+    return 200, salida
+
+
+# ── D105 · R-SEG.4 · Envíos de prueba ────────────────────────────────
+
+@ruta("GET", "/encuestas/<encuesta_id>/mensajes/<mensaje_id>/pruebas", "leer",
+      requisito="R-SEG.4")
+def ver_pruebas(ctx, actor, params, cuerpo, consulta):
+    return 200, mensajes.pruebas(ctx.boveda, _entero(params["encuesta_id"]),
+                                 _entero(params["mensaje_id"]))
+
+
+@ruta("POST", "/encuestas/<encuesta_id>/mensajes/<mensaje_id>/pruebas", "enviar_mensajes",
+      requisito="R-SEG.4")
+def enviar_prueba(ctx, actor, params, cuerpo, consulta):
+    """Manda el mensaje a un número de prueba. No crea persona ni
+    convocatoria; el botón lleva `prueba`, nunca un id_persona; tope diario
+    por mensaje."""
+    cuerpo = cuerpo or {}
+    return 201, mensajes.enviar_prueba(
+        ctx.boveda, _entero(params["encuesta_id"]), _entero(params["mensaje_id"]),
+        cuerpo.get("celular"), nombre=cuerpo.get("nombre"), actor=actor)
 
 
 @ruta("GET", "/encuestas/<encuesta_id>/muestra", "leer", requisito="R3.12")
@@ -1429,6 +1502,28 @@ def ver_composicion_de_ambito(ctx, actor, params, cuerpo, consulta):
     # para esta vista (`base_chica`).
     if _entero(consulta.get("base_chica")):
         composicion.con_base_chica(salida, max(1, _entero(consulta.get("base_chica"))))
+    salida["vistas_de_cruce"] = composicion.VISTAS_DE_CRUCE
+    return 200, salida
+
+
+@ruta("POST", "/consultas/composicion", "consultar", requisito="R-CON.3")
+def composicion_de_consulta(ctx, actor, params, cuerpo, consulta):
+    """R-CON.3 — la composición del resultado de una consulta. Sin criterios
+    semánticos: `definicion` (con la `semilla` del resultado) → el segmento
+    completo, la muestra sorteada y la diferencia por categoría, marcando las
+    que pasan `umbral_pp`. Semántica: `ids_persona` del resultado → su
+    composición. Todo en la bóveda: no abre el store semántico."""
+    cuerpo = cuerpo or {}
+    definicion = cuerpo.get("definicion")
+    if isinstance(definicion, dict):
+        # R-TEM.6 — el mismo control que al correr la consulta.
+        tematicas.exigir_permiso_para_criterios(
+            ctx.boveda, definicion.get("criterios"), actor)
+    dimensiones, cruce_de = _dimensiones_y_cruce(cuerpo)
+    salida = composicion.composicion_de_consulta(
+        ctx.boveda, definicion=definicion, ids_persona=cuerpo.get("ids_persona"),
+        dimensiones=dimensiones or None, cruce_de=cruce_de or None,
+        umbral=cuerpo.get("umbral_pp"), cantidad=_entero(cuerpo.get("cantidad")))
     salida["vistas_de_cruce"] = composicion.VISTAS_DE_CRUCE
     return 200, salida
 

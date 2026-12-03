@@ -328,7 +328,10 @@ function pintarCanales(ficha) {
       return `<tr>
         <td class="td-strong">${esc(titulo)}</td>
         <td><span class="badge ${activo ? 'est-vigente' : 'badge-off'}">
-          ${activo ? 'acepta' : (preferencia ? 'revocado' : 'sin registrar')}</span></td>
+          ${activo ? 'acepta' : (preferencia ? 'revocado' : 'sin registrar')}</span>
+          ${clave === 'whatsapp' && ficha.sin_whatsapp ? `<span class="badge badge-off"
+            data-sin-whatsapp title="${esc(`${ficha.sin_whatsapp.motivo || ''} · desde el ${
+              fechaCorta(ficha.sin_whatsapp.detectado_en)}`)}">número sin WhatsApp</span>` : ''}</td>
         <td class="small mono muted">${esc(preferencia?.version_texto || '—')}</td>
         <td class="small muted">${esc(preferencia?.origen || '—')}</td>
         <td class="td-acciones">
@@ -339,6 +342,10 @@ function pintarCanales(ficha) {
       </tr>`;
     }).join('')}</tbody>
   </table></div>
+  ${ficha.sin_whatsapp ? `<div class="alert alert-warn" style="margin:.75rem 1.5rem 0"
+    data-aviso-sin-whatsapp>Meta informó el ${esc(fechaCorta(ficha.sin_whatsapp.detectado_en))}
+    que su celular <strong>no tiene WhatsApp</strong>: los envíos por WhatsApp la dejan
+    afuera mientras tenga ese número. Si lo corrige, la marca deja de aplicar.</div>` : ''}
   <div class="small muted" style="padding:.75rem 1.5rem">
     Para enviar por un canal hacen falta <strong>los dos ejes</strong>: el
     consentimiento de contacto y la preferencia de ese canal. Sin canal de

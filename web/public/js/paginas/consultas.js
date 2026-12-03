@@ -22,6 +22,9 @@ import * as respuestas from '../respuestas.js';
 import { pintarOrigen } from '../origen.js';
 import * as listaNegra from '../lista_negra.js';
 import {
+  configurarCruces, pintarCruce, opcionesDeCruce, engancharVistasDeCruce,
+} from './composicion.js';
+import {
   $, $$, esc, encabezado, token, vacio, cargando, toast, modal, cerrarModal,
   leerFormulario, alerta, activarTokens, fechaCorta, confirmar,
 } from '../ui.js';
@@ -66,6 +69,11 @@ let sondeo = null;
 const TAM_LOTE_VERIFICACION = 25;
 
 let ultimoResultado = null;
+// R-CON.3 — el panel de composición del resultado: abierto o no, el cruce
+// elegido, el umbral y la última salida (para no volver a pedirla si el
+// resultado no cambió, por ejemplo al ordenar la tabla).
+const composicionDelResultado = { abierta: false, cruce: '', umbral: null, clave: null,
+                                  salida: null };
 let nombresResueltos = {};   // id_persona → datos de contacto, si se pidieron
 
 /* R3.14 — las dimensiones ya no son una lista escrita acá: salen del
@@ -160,6 +168,16 @@ export async function render(main, ctx) {
       relacion: 'audiencia',
       etiqueta: `No está en la audiencia de «${agregandoA.nombre}»` });
   }
+  // R-CON.1 — viene de «Revisar consulta» en un paso de la audiencia: se
+  // carga la definición con que se armó (criterios, panel, modo, semilla),
+  // para leerla o volver a correrla. No se agrega a ninguna encuesta.
+  const revisando = ctx.contexto?.revisar || null;
+  if (revisando?.definicion) {
+    definicion = { ...definicion, ...revisando.definicion,
+                   criterios: [...(revisando.definicion.criterios || [])] };
+    ultimoResultado = null;
+    agregandoA = null;
+  }
   const [{ items: paneles }, guardadas, atributosDelCatalogo] = await Promise.all([
     api.paneles.listar(),
     api.consultas.guardadas().catch(() => ({ items: [] })),
@@ -179,6 +197,12 @@ export async function render(main, ctx) {
       botón es «Agregar a la encuesta».
       <button class="btn btn-outline btn-sm" id="dejar-de-agregar" style="margin-left:.5rem">
         Dejar de agregar</button></div>` : ''}
+    ${revisando ? `<div class="alert alert-info" id="aviso-revisando">
+      <strong>Consulta con la que se armó un paso de la audiencia de «${esc(revisando.encuesta
+        || '')}»</strong>${revisando.fecha ? ` (${esc(revisando.fecha)})` : ''}. Con la misma
+      semilla, correrla de nuevo devuelve la misma selección si el panel no cambió.
+      ${revisando.vigente === false ? `<div data-revisar-no-vigente>Algo de lo que nombra ya no
+        existe: los criterios marcados se muestran como se guardaron.</div>` : ''}</div>` : ''}
     <div class="card">
       <div class="card-header">
         <span class="card-header-title">Criterios</span>
@@ -349,8 +373,9 @@ function pintarCriterios() {
            <strong>${esc(Array.isArray(c.valor) ? c.valor.join(' o ') : c.valor)}</strong>`}`
       : `<span class="badge badge-user">demográfico</span>
          <strong>${esc(catalogo.etiquetaDe(catalogoDeAtributos, c.dimension))}</strong>
-         ${esc(OPERADORES[c.operador] || c.operador)}
-         <strong>${esc(Array.isArray(c.valor) ? c.valor.join(', ') : c.valor)}</strong>`;
+         ${esc(OPERADORES[c.operador] || c.operador)}${['in', 'not_in'].includes(c.operador) ? ':' : ''}
+         <strong>${esc((Array.isArray(c.valor) ? c.valor : [c.valor])
+           .map((v) => catalogo.etiquetaDeValor(catalogoDeAtributos, c.dimension, v)).join(', '))}</strong>`;
     return `<div class="fila-criterio">
       <div>${cuerpo}</div>
       <button class="btn btn-outline btn-sm btn-del" data-quitar="${i}">Quitar</button>
@@ -704,6 +729,13 @@ export function etiquetaDeParticipacion(relacion, operador, ventana, veces = 1) 
   return ventana.tipo === 'siempre' ? `Nunca ${que}` : `No ${que} ${cuando}`;
 }
 
+/* R-CON.2 (D102) — un criterio categórico se elige con casillas de las
+   categorías reales del catálogo: una marcada es «es», varias «es alguno
+   de», y con «excepto» «no es ninguno de». Escribir «Montevideo,Canelones»
+   a mano dejaba el filtro en cero ante cualquier diferencia con la clave
+   canónica. Lo que no tiene categorías (la edad, un atributo numérico o de
+   texto) sigue con operador y valor; las consultas guardadas con el formato
+   anterior (una lista) se leen igual, porque el criterio es el mismo. */
 function abrirCriterioDemografico() {
   const caja = modal({
     titulo: 'Criterio demográfico',
@@ -712,60 +744,106 @@ function abrirCriterioDemografico() {
         Los atributos demográficos viven en la bóveda. Este filtro se resuelve
         ahí y nunca se copia al store semántico.
       </div>
-      <div class="form-row">
-        <div class="form-group"><label>Dimensión</label>
-          <select class="fselect" name="dimension">
-            ${catalogo.filtrables(catalogoDeAtributos).map((a) =>
-              `<option value="${esc(a.clave)}">${esc(a.etiqueta)}${a.es_especial ? ' · especial' : ''}</option>`).join('')}
-          </select></div>
-        <div class="form-group"><label>Operador</label>
-          <select class="fselect" name="operador">
-            ${Object.entries(OPERADORES).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}
-          </select></div>
+      <div class="form-group"><label>Dimensión</label>
+        <select class="fselect" name="dimension">
+          ${catalogo.filtrables(catalogoDeAtributos).map((a) =>
+            `<option value="${esc(a.clave)}">${esc(a.etiqueta)}${a.es_especial ? ' · especial' : ''}</option>`).join('')}
+        </select></div>
+      <div data-seccion="categorias">
+        <div class="form-group"><label>Categorías</label>
+          <div id="casillas-categorias" style="display:flex;flex-wrap:wrap;gap:.3rem .9rem"></div>
+          <div class="toolbar" style="margin-top:.4rem">
+            <button type="button" class="btn-link small" data-marcar="todas">Marcar todas</button>
+            <button type="button" class="btn-link small" data-marcar="ninguna">Ninguna</button>
+          </div></div>
+        <label class="check small"><input type="checkbox" id="criterio-excepto" />
+          Excepto: quienes <strong>no</strong> son ninguna de las marcadas</label>
+        <div class="field-hint" id="resumen-categorias"></div>
       </div>
-      <div class="form-group"><label>Valor</label>
-        <input type="text" name="valor" placeholder="F" list="valores-dimension" />
-        <datalist id="valores-dimension"></datalist>
-        <div class="field-hint" id="hint-valor">
-          Para «es alguno de», separá los valores con coma.
-        </div></div>`,
+      <div data-seccion="libre">
+        <div class="form-row">
+          <div class="form-group"><label>Operador</label>
+            <select class="fselect" name="operador">
+              ${Object.entries(OPERADORES).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}
+            </select></div>
+          <div class="form-group"><label>Valor</label>
+            <input type="text" name="valor" placeholder="30" />
+            <div class="field-hint" id="hint-valor">
+              Para «es alguno de», separá los valores con coma.
+            </div></div>
+        </div>
+      </div>`,
     acciones: [
       { texto: 'Cancelar', clase: 'btn-outline', onClick: cerrarModal },
       { texto: 'Agregar', clase: 'btn-orange', onClick: (c) => {
-          const datos = leerFormulario(c);
-          if (!datos.valor) { toast('Falta el valor.', 'err'); return; }
-          const lista = ['in', 'not_in'].includes(datos.operador);
-          definicion.criterios.push({
-            tipo: 'demografico', dimension: datos.dimension,
-            operador: datos.operador,
-            valor: lista ? datos.valor.split(',').map((v) => v.trim()).filter(Boolean)
-                         : datos.valor,
-          });
+          const criterio = criterioDelModal(c);
+          if (!criterio) return;
+          definicion.criterios.push(criterio);
           cerrarModal();
           pintarCriterios();
         } },
     ],
   });
-  /* R3.14 — las categorías admitidas salen del catálogo, así que el campo
-     de valor se autocompleta con ellas. Con vocabulario canónico, tipear
-     «Medio alto» donde la categoría es `medio_alto` deja el filtro en cero y
-     nadie entiende por qué. */
-  const hint = $('#hint-valor', caja);
-  const lista$ = $('#valores-dimension', caja);
-  const actualizarValores = (clave) => {
-    const categorias = catalogo.categoriasDe(catalogoDeAtributos, clave);
-    lista$.innerHTML = categorias.map(
-      (c) => `<option value="${esc(c.clave)}">${esc(c.etiqueta)}</option>`).join('');
-    hint.textContent = categorias.length
-      ? `Categorías: ${categorias.map((c) => c.clave).join(', ')}. `
-        + 'Para «es alguno de», separalas con coma.'
-      : clave === 'edad'
-        ? 'Un número de años.'
-        : 'Para «es alguno de», separá los valores con coma.';
-  };
   const dimension$ = $('[name="dimension"]', caja);
-  dimension$.onchange = (e) => actualizarValores(e.target.value);
-  actualizarValores(dimension$.value);
+  const actualizar = () => pintarSeccionesDeCriterio(caja, dimension$.value);
+  dimension$.onchange = actualizar;
+  $('#criterio-excepto', caja).onchange = () => resumirCategorias(caja);
+  $$('[data-marcar]', caja).forEach((b) => {
+    b.onclick = () => {
+      $$('[data-categoria]', caja).forEach((x) => { x.checked = b.dataset.marcar === 'todas'; });
+      resumirCategorias(caja);
+    };
+  });
+  actualizar();
+}
+
+function pintarSeccionesDeCriterio(caja, clave) {
+  const categorias = catalogo.categoriasDe(catalogoDeAtributos, clave);
+  const conCasillas = categorias.length > 0;
+  $('[data-seccion="categorias"]', caja).hidden = !conCasillas;
+  $('[data-seccion="libre"]', caja).hidden = conCasillas;
+  $('#casillas-categorias', caja).innerHTML = categorias.map((cat) => `
+    <label class="check small"><input type="checkbox" data-categoria value="${esc(cat.clave)}" />
+      ${esc(cat.etiqueta)}</label>`).join('');
+  $$('[data-categoria]', caja).forEach((x) => { x.onchange = () => resumirCategorias(caja); });
+  $('#criterio-excepto', caja).checked = false;
+  $('#hint-valor', caja).textContent = clave === 'edad' ? 'Un número de años.'
+    : 'Para «es alguno de», separá los valores con coma.';
+  resumirCategorias(caja);
+}
+
+/* Lo que va a quedar, en palabras, mientras se marca. */
+function resumirCategorias(caja) {
+  const marcadas = $$('[data-categoria]', caja).filter((x) => x.checked);
+  const excepto = $('#criterio-excepto', caja).checked;
+  const etiquetas = marcadas.map((x) => x.parentElement.textContent.trim());
+  $('#resumen-categorias', caja).textContent = !marcadas.length ? 'Marcá al menos una.'
+    : excepto ? `No es ninguno de: ${etiquetas.join(', ')}`
+      : marcadas.length === 1 ? `Es ${etiquetas[0]}` : `Es alguno de: ${etiquetas.join(', ')}`;
+}
+
+/* El criterio que arma el modal: `eq` con una casilla, `in` con varias,
+   `not_in` con «excepto». Sin categorías, operador y valor como antes. */
+function criterioDelModal(caja) {
+  const dimension = $('[name="dimension"]', caja).value;
+  if (!$('[data-seccion="categorias"]', caja).hidden) {
+    const valores = $$('[data-categoria]', caja).filter((x) => x.checked).map((x) => x.value);
+    if (!valores.length) { toast('Marcá al menos una categoría.', 'err'); return null; }
+    const excepto = $('#criterio-excepto', caja).checked;
+    return {
+      tipo: 'demografico', dimension,
+      operador: excepto ? 'not_in' : valores.length === 1 ? 'eq' : 'in',
+      valor: excepto || valores.length > 1 ? valores : valores[0],
+    };
+  }
+  const operador = $('[name="operador"]', caja).value;
+  const valor = $('[name="valor"]', caja).value.trim();
+  if (!valor) { toast('Falta el valor.', 'err'); return null; }
+  const lista = ['in', 'not_in'].includes(operador);
+  return {
+    tipo: 'demografico', dimension, operador,
+    valor: lista ? valor.split(',').map((v) => v.trim()).filter(Boolean) : valor,
+  };
 }
 
 /* A6 — los cuatro parámetros, nombrados por lo que hacen. `limite` estaba
@@ -1171,10 +1249,14 @@ function pintarResultado(resultado) {
         ${esCompleta || esDemografica ? paginacionHtml(resultado) : ''}
       </div>
     </div>
+    <div id="composicion-resultado"></div>
     ${esDemografica ? '' : `${pintarExcluidos(resultado)}${esCompleta ? '' : pintarDiagnostico(resultado)}`}`;
 
   activarTokens(caja);
   engancharAcciones(caja, resultado);
+  // R-CON.3 — abierta, la composición acompaña al resultado: otro sorteo u
+  // otra página la recalculan.
+  if (composicionDelResultado.abierta) cargarComposicionDelResultado(resultado);
   $$('[data-pagina-resultado]', caja).forEach((b) => {
     b.onclick = () => (esCompleta
       ? abrirResultadoCompleto(resultado.ejecucion.ejecucion_id,
@@ -1193,6 +1275,141 @@ function pintarResultado(resultado) {
       pintarResultado(resultado);
     };
   });
+}
+
+/* ── R-CON.3 (D102) · La composición del resultado ───────────────── */
+
+/* Sin criterios semánticos, el resultado es un sorteo del segmento: se
+   muestran lado a lado el segmento completo, la muestra que se ve (la misma
+   semilla y página) y la diferencia por categoría, marcando la que se aparta
+   más que el umbral. Con criterios semánticos, la composición de las personas
+   del resultado. Todo se cuenta en la bóveda: no toca el store semántico ni
+   llama a Claude. Los cruces son los de la sección Composición. */
+function pedidoDeComposicion(resultado) {
+  const dimensiones = catalogo.categoricos(catalogoDeAtributos).map((a) => a.clave);
+  const comun = { dimensiones, cruce: composicionDelResultado.cruce || undefined,
+                  umbralPp: composicionDelResultado.umbral ?? undefined };
+  if (resultado.tipo === 'demografica') {
+    return { ...comun, definicion: definicionDelResultado() };
+  }
+  return { ...comun, idsPersona: resultado.items.map((item) => item.id_persona) };
+}
+
+async function cargarComposicionDelResultado(resultado) {
+  const caja = $('#composicion-resultado');
+  if (!caja) return;
+  if (!composicionDelResultado.abierta) { caja.innerHTML = ''; return; }
+  const pedido = pedidoDeComposicion(resultado);
+  const clave = JSON.stringify(pedido);
+  if (composicionDelResultado.clave === clave && composicionDelResultado.salida) {
+    pintarComposicionDelResultado(caja, resultado, composicionDelResultado.salida);
+    return;
+  }
+  caja.innerHTML = `<div class="card"><div class="card-body">${cargando('10vh')}</div></div>`;
+  try {
+    const salida = await api.consultas.composicion(pedido);
+    Object.assign(composicionDelResultado, { clave, salida });
+    configurarCruces(catalogoDeAtributos, salida.vistas_de_cruce);
+    pintarComposicionDelResultado(caja, resultado, salida);
+  } catch (error) {
+    caja.innerHTML = `<div class="card"><div class="card-body">${alerta(error.message)}</div></div>`;
+  }
+}
+
+const porcentaje = (v) => (v == null ? '—' : `${(v * 100).toFixed(1)} %`);
+
+function tablaComparada(d) {
+  return `<div class="table-wrap"><table data-comparacion="${esc(d.dimension)}">
+    <thead><tr><th>${esc(catalogo.etiquetaDe(catalogoDeAtributos, d.dimension))}</th>
+      <th class="num">Segmento</th><th class="num">%</th>
+      <th class="num">Muestra</th><th class="num">%</th>
+      <th class="num">Diferencia</th></tr></thead>
+    <tbody>${d.categorias.map((c) => `<tr ${c.se_aparta ? 'data-se-aparta class="fila-alerta"' : ''}>
+      <td class="td-strong">${esc(catalogo.etiquetaDeValor(catalogoDeAtributos, d.dimension,
+        c.categoria))}</td>
+      <td class="num">${c.segmento}</td><td class="num">${porcentaje(c.proporcion_segmento)}</td>
+      <td class="num">${c.muestra}</td><td class="num">${porcentaje(c.proporcion_muestra)}</td>
+      <td class="num ${c.se_aparta ? 'texto-peligro td-strong' : ''}">${c.diferencia_pp > 0 ? '+' : ''}${
+        c.diferencia_pp} pp${c.se_aparta ? ' ⚠' : ''}</td></tr>`).join('')}</tbody>
+    </table></div>
+    ${d.sin_dato_segmento ? `<p class="small muted">${d.sin_dato_segmento} del segmento sin
+      dato.</p>` : ''}`;
+}
+
+function tablaDeComposicion(d) {
+  return `<div class="table-wrap"><table data-composicion="${esc(d.dimension)}">
+    <thead><tr><th>${esc(catalogo.etiquetaDe(catalogoDeAtributos, d.dimension))}</th>
+      <th class="num">Personas</th><th class="num">%</th></tr></thead>
+    <tbody>${d.categorias.map((c) => `<tr>
+      <td class="td-strong">${esc(catalogo.etiquetaDeValor(catalogoDeAtributos, d.dimension,
+        c.categoria))}</td>
+      <td class="num">${c.observados}</td><td class="num">${porcentaje(c.proporcion_observada)}</td>
+    </tr>`).join('')}</tbody></table></div>
+    ${d.sin_dato ? `<p class="small muted">${d.sin_dato} sin dato.</p>` : ''}`;
+}
+
+function pintarComposicionDelResultado(caja, resultado, salida) {
+  const comparada = !!salida.comparacion;
+  const dimensionesDisponibles = catalogo.categoricos(catalogoDeAtributos);
+  const [cruceA, cruceB] = (composicionDelResultado.cruce || '').split(',');
+  const opcion = (a, actual) => `<option value="${esc(a.clave)}" ${a.clave === actual
+    ? 'selected' : ''}>${esc(a.etiqueta)}</option>`;
+  caja.innerHTML = `<div class="card" data-composicion-resultado>
+    <div class="card-header">
+      <span class="card-header-title">Composición del resultado</span>
+      <span class="badge badge-off">en la bóveda</span>
+    </div>
+    <div class="card-body">
+      ${comparada ? `<div class="resultado" data-resumen-composicion>
+          <div class="r"><div class="r-num" data-segmento>${salida.segmento}</div>
+            <div class="r-label">En el segmento</div></div>
+          <div class="r"><div class="r-num" data-muestra>${salida.muestra}</div>
+            <div class="r-label">En la muestra que se ve</div></div>
+          <div class="r ${salida.se_apartan ? 'alerta' : ''}"><div class="r-num" data-se-apartan
+            >${salida.se_apartan}</div><div class="r-label">Categorías que se apartan</div></div>
+        </div>
+        <div class="toolbar" style="margin:.6rem 0">
+          <label class="small">Marcar las que se apartan más de
+            <input type="number" id="umbral-composicion" min="0" max="100" step="0.5"
+              value="${salida.umbral_pp}" style="width:5rem" /> puntos</label>
+          <span class="small muted">Semilla <code>${esc(salida.ambito?.semilla || '')}</code>:
+            «Volver a sortear» la recalcula.</span>
+        </div>`
+    : `<p class="small muted">${salida.miembros} persona(s) del resultado.</p>`}
+      ${(salida.avisos || []).map((a) => `<p class="small muted">${esc(a)}</p>`).join('')}
+      ${comparada ? salida.comparacion.map(tablaComparada).join('')
+    : salida.dimensiones.map(tablaDeComposicion).join('')}
+      <div class="toolbar" style="margin-top:.8rem">
+        <span class="small">Cruzar</span>
+        <select class="fselect" id="cruce-a" style="width:auto"><option value="">—</option>
+          ${dimensionesDisponibles.map((a) => opcion(a, cruceA)).join('')}</select>
+        <span class="small">×</span>
+        <select class="fselect" id="cruce-b" style="width:auto"><option value="">—</option>
+          ${dimensionesDisponibles.map((a) => opcion(a, cruceB)).join('')}</select>
+        <button class="btn btn-outline btn-sm" id="cruzar-composicion">Cruzar</button>
+      </div>
+    </div></div>
+    ${salida.cruce ? pintarCruce(salida.cruce, opcionesDeCruce(salida, 'cruce')) : ''}
+    ${salida.cruce_segmento ? pintarCruce(salida.cruce_segmento,
+      opcionesDeCruce(salida, 'cruce-segmento')) : ''}`;
+  engancharVistasDeCruce(caja, salida);
+  const umbral = $('#umbral-composicion', caja);
+  if (umbral) {
+    umbral.onchange = () => {
+      composicionDelResultado.umbral = Number(umbral.value);
+      cargarComposicionDelResultado(resultado);
+    };
+  }
+  $('#cruzar-composicion', caja).onclick = () => {
+    const a = $('#cruce-a', caja).value;
+    const b = $('#cruce-b', caja).value;
+    if ((a || b) && (!a || !b || a === b)) {
+      toast('Elegí dos dimensiones distintas para cruzar.', 'err');
+      return;
+    }
+    composicionDelResultado.cruce = a && b ? `${a},${b}` : '';
+    cargarComposicionDelResultado(resultado);
+  };
 }
 
 /* R-ALE — cómo se eligieron las personas, a la vista: el modo, la semilla
@@ -1305,6 +1522,9 @@ function barraDeAcciones(resultado) {
           : 'Primero hay que reidentificar: exportar con datos no puede ser un segundo camino para sacar PII.'}"
         >CSV con datos</button>
       <button class="btn btn-outline btn-sm" id="elegir-columnas">Columnas</button>
+      <button class="btn btn-outline btn-sm" id="ver-composicion"
+        title="Sexo, edad, departamento… del resultado, resuelto en la bóveda"
+        aria-pressed="${composicionDelResultado.abierta}">Composición</button>
       <button class="btn btn-outline btn-sm" id="crear-panel">Crear panel</button>
       <button class="btn btn-outline btn-sm" id="crear-encuesta"
         title="Una encuesta independiente con estas personas como audiencia">Crear encuesta</button>
@@ -1321,6 +1541,11 @@ function engancharAcciones(caja, resultado) {
   $('#crear-encuesta', caja).onclick = crearEncuestaDesdeConsulta;
   $('#agregar-a-encuesta', caja)?.addEventListener('click', agregarALaEncuesta);
   $('#elegir-columnas', caja).onclick = abrirElegirColumnas;
+  $('#ver-composicion', caja).onclick = () => {
+    composicionDelResultado.abierta = !composicionDelResultado.abierta;
+    $('#ver-composicion', caja).setAttribute('aria-pressed', String(composicionDelResultado.abierta));
+    cargarComposicionDelResultado(resultado);
+  };
   $$('[data-detalle]', caja).forEach((b) => {
     b.onclick = () => abrirDetalle(resultado.items[Number(b.dataset.detalle)]);
   });

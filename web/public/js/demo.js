@@ -1514,6 +1514,7 @@ export async function responder(metodo, camino, cuerpo = {}, consulta = {}) {
     return {
       id_persona: persona.id_persona,
       lista_negra: listaNegraDe(persona.id_persona),
+      sin_whatsapp: sinWhatsappDemo(persona.id_persona),
       persona: {
         documento: persona.documento, nombre: persona.nombre, sexo: persona.sexo,
         fecha_nacimiento: persona.fecha_nacimiento, localidad: persona.localidad,
@@ -1978,7 +1979,8 @@ export async function responder(metodo, camino, cuerpo = {}, consulta = {}) {
       return visible;
     }
     if (metodo === 'GET') {
-      return { items: bd.pasosDeAudiencia.filter((p) => p.encuesta_id === encuesta.id) };
+      return { items: bd.pasosDeAudiencia.filter((p) => p.encuesta_id === encuesta.id)
+        .map((p) => ({ ...p, descripcion: describirDefinicionDemo(p.definicion) })) };
     }
     if (encuesta.estado === 'cerrada') {
       throw new ErrorDemo('La encuesta está cerrada: no admite agregar audiencia.', 409,
@@ -2164,13 +2166,29 @@ export async function responder(metodo, camino, cuerpo = {}, consulta = {}) {
     const si = (v) => (v === undefined || v === '' ? null : ['si', 'sí', '1', 'true'].includes(v));
     const texto = String(consulta.buscar || '').toLowerCase();
     const mensajeId = Number(consulta.mensaje_id || 0);
+    // R-SEG.1 — por el estado del último envío; sin estados, «lo recibió».
+    const estados = consulta.estado_mensaje
+      ? String(consulta.estado_mensaje).split(',').map((e) => e.trim()).filter(Boolean) : null;
+    if ((estados || consulta.recibio !== undefined) && !mensajeId) {
+      throw new ErrorDemo('Para filtrar por estado del mensaje, elegí el mensaje.', 400);
+    }
+    (estados || []).forEach((e) => {
+      if (!ESTADOS_DE_SEGUIMIENTO_DEMO[e]) throw new ErrorDemo(`Estado desconocido: ${e}.`, 400);
+    });
     const recibio = consulta.recibio === undefined ? true : si(consulta.recibio);
+    const cumpleMensaje = (p) => {
+      if (!mensajeId) return true;
+      const { estado } = estadoDeMensajeDemo(mensajeId, p.id_persona);
+      return estados ? estados.includes(estado)
+        : ['enviado', 'entregado', 'leido'].includes(estado) === recibio;
+    };
     const filtrados = todos.filter((p) => (!texto || [p.nombre, p.email, p.id_persona,
       p.id_en_origen].some((v) => String(v || '').toLowerCase().includes(texto)))
       && (si(consulta.respondio) === null || p.respondio === si(consulta.respondio))
       && (si(consulta.convocado) === null || p.convocado === si(consulta.convocado))
-      && (!mensajeId || bd.envios.some((e) => e.encuesta_mensaje_id === mensajeId
-        && e.id_persona === p.id_persona && e.estado !== 'fallido') === recibio))
+      && cumpleMensaje(p))
+      .map((p) => (mensajeId
+        ? { ...p, estado_mensaje: estadoDeMensajeDemo(mensajeId, p.id_persona) } : p))
       .sort((a, b) => String(a.nombre || '').localeCompare(String(b.nombre || '')));
     const porPagina = Number(consulta.por_pagina) || 50;
     const pagina = Number(consulta.pagina) || 1;
@@ -2179,6 +2197,7 @@ export async function responder(metodo, camino, cuerpo = {}, consulta = {}) {
       total: filtrados.length, pagina, por_pagina: porPagina,
       paginas: Math.max(1, Math.ceil(filtrados.length / porPagina)),
       conteos: conteosDeEncuesta(Number(partes[1])),
+      estados_de_mensaje: ESTADOS_DE_SEGUIMIENTO_DEMO,
     };
   }
 
@@ -2761,6 +2780,8 @@ export async function responder(metodo, camino, cuerpo = {}, consulta = {}) {
   /* ══════════════════════════════════════════════════════════════
      Fase 2
      ══════════════════════════════════════════════════════════════ */
+
+  if (clave === 'POST /consultas/composicion') return composicionDeConsultaDemo(cuerpo || {});
 
   if (clave === 'POST /consultas') {
     // R-LN.2 — marcados, no ocultos (la demo es admin: ve el motivo).
@@ -4974,6 +4995,103 @@ function composicionDemo(panelId, consulta, otro = null) {
   return salida;
 }
 
+/* R-CON.3 (D102) — la composición del resultado de una consulta, como
+   `composicion.composicion_de_consulta`: sin criterios semánticos, segmento,
+   muestra (la página del sorteo con esa semilla) y diferencia; con
+   `ids_persona`, la composición de esa gente. */
+function composicionDeConsultaDemo(cuerpo) {
+  const dimensiones = (cuerpo.dimensiones || Object.keys(DIMENSIONES_DEMO))
+    .filter((d) => DIMENSIONES_DEMO[d]);
+  const umbral = cuerpo.umbral_pp == null ? 5 : Number(cuerpo.umbral_pp);
+  const contar = (gente, d) => {
+    const cuenta = {};
+    let sinDato = 0;
+    gente.forEach((p) => {
+      const v = DIMENSIONES_DEMO[d](p);
+      if (v == null || v === '') sinDato += 1;
+      else cuenta[v] = (cuenta[v] || 0) + 1;
+    });
+    return { cuenta, sinDato };
+  };
+  const cruceDe = (gente) => {
+    if (!cuerpo.cruce) return null;
+    const [a, b] = String(cuerpo.cruce).split(',');
+    const celdas = {};
+    gente.forEach((p) => {
+      const k = `${DIMENSIONES_DEMO[a](p) || '(sin dato)'}|${DIMENSIONES_DEMO[b](p) || '(sin dato)'}`;
+      celdas[k] = (celdas[k] || 0) + 1;
+    });
+    const lista = Object.entries(celdas).map(([k, n]) => {
+      const [va, vb] = k.split('|');
+      return { [a]: va, [b]: vb, observados: n };
+    });
+    return { dimensiones: [a, b], miembros: gente.length, brecha_disponible: false,
+             motivo_sin_brecha: 'El cruce es descriptivo.', celdas: lista,
+             tabla: tablaDeCruceDemo(lista, a, b) };
+  };
+  const vistas = { n: 'Cantidad (N)', columna: '% de columna', fila: '% de fila',
+                   total: '% del total' };
+  const persona = (id) => bd.personas.find((x) => x.id_persona === id);
+  if (cuerpo.ids_persona) {
+    const gente = cuerpo.ids_persona.map(persona).filter(Boolean);
+    return {
+      ambito: { tipo: 'consulta', nombre: 'Resultado de la consulta', semantica: true },
+      objetivo_admitido: false, objetivo_cargado: false, miembros: gente.length,
+      dimensiones: dimensiones.map((d) => {
+        const { cuenta, sinDato } = contar(gente, d);
+        return { dimension: d, sin_dato: sinDato, categorias: Object.entries(cuenta)
+          .map(([categoria, n]) => ({ categoria, observados: n,
+            proporcion_observada: Number((n / (gente.length - sinDato || 1)).toFixed(4)) })) };
+      }),
+      avisos: ['La composición es la de las personas del resultado.'],
+      cruce: cruceDe(gente), vistas_de_cruce: vistas,
+    };
+  }
+  const definicion = cuerpo.definicion || {};
+  if ((definicion.criterios || []).some((c) => c.tipo === 'semantico' || (!c.dimension && c.texto))) {
+    throw new ErrorDemo('Una consulta con criterios semánticos se compone con sus personas '
+      + '(ids_persona).', 400);
+  }
+  if (!definicion.semilla) {
+    throw new ErrorDemo('Falta la semilla del resultado que se ve.', 400, { campo: 'semilla' });
+  }
+  const todo = correrConsulta({ ...definicion, limite: 100000, pagina: 1 });
+  const limite = Number(definicion.limite) || 50;
+  const pagina = Number(definicion.pagina) || 1;
+  const segmento = todo.items.map((i) => persona(i.id_persona)).filter(Boolean);
+  const muestra = segmento.slice((pagina - 1) * limite, pagina * limite);
+  const comparacion = dimensiones.map((d) => {
+    const seg = contar(segmento, d);
+    const mue = contar(muestra, d);
+    const baseSeg = segmento.length - seg.sinDato || 1;
+    const baseMue = muestra.length - mue.sinDato || 1;
+    const categorias = [...new Set([...Object.keys(seg.cuenta), ...Object.keys(mue.cuenta)])]
+      .sort().map((categoria) => {
+        const ps = (seg.cuenta[categoria] || 0) / baseSeg;
+        const pm = (mue.cuenta[categoria] || 0) / baseMue;
+        const diferencia = Number(((pm - ps) * 100).toFixed(1));
+        return { categoria, segmento: seg.cuenta[categoria] || 0,
+                 proporcion_segmento: Number(ps.toFixed(4)),
+                 muestra: mue.cuenta[categoria] || 0, proporcion_muestra: Number(pm.toFixed(4)),
+                 diferencia_pp: diferencia, se_aparta: Math.abs(diferencia) > umbral };
+      });
+    return { dimension: d, categorias, sin_dato_segmento: seg.sinDato,
+             sin_dato_muestra: mue.sinDato,
+             se_apartan: categorias.filter((c) => c.se_aparta).length };
+  });
+  return {
+    ambito: { tipo: 'consulta', nombre: 'Resultado de la consulta', semantica: false,
+              semilla: definicion.semilla },
+    objetivo_admitido: false, objetivo_cargado: false,
+    segmento: segmento.length, muestra: muestra.length,
+    muestra_desde: (pagina - 1) * limite + 1, umbral_pp: umbral, comparacion,
+    se_apartan: comparacion.reduce((n, d) => n + d.se_apartan, 0),
+    avisos: ['La muestra es la página que se ve del sorteo, con su semilla.'],
+    cruce: cruceDe(muestra), cruce_segmento: cuerpo.cruce ? cruceDe(segmento) : null,
+    vistas_de_cruce: vistas,
+  };
+}
+
 /* R-COMP.1 — las cuatro vistas de un cruce, como `composicion.tabla_de_cruce`. */
 function tablaDeCruceDemo(celdas, a, b, umbral = 30) {
   const filas = [...new Set(celdas.map((c) => c[a]))].sort();
@@ -5287,6 +5405,11 @@ function mensajeDemo(m) {
       .map((e) => e.id_persona)).size,
     fallidos: suyos.filter((e) => e.estado === 'fallido').length,
     ultimo_envio: suyos.length ? suyos[suyos.length - 1].enviado_en : null,
+    // P1 — por el estado del último envío de cada persona.
+    por_estado: [...new Set(suyos.map((e) => e.id_persona))].reduce((cuenta, id) => {
+      const { estado } = estadoDeMensajeDemo(m.id, id);
+      return { ...cuenta, [estado]: (cuenta[estado] || 0) + 1 };
+    }, {}),
   };
 }
 
@@ -5348,7 +5471,14 @@ function guardarMensajeDemo(encuesta, cuerpo, existente = null) {
   return { ...mensajeDemo(mensaje), avisos };
 }
 
-function publicoDemo(encuestaId, mensajeId, cual) {
+function publicoDemo(encuestaId, mensajeId, cual, idPersona = null) {
+  if (cual === 'individual') {
+    if (!bd.participaciones.some((p) => p.encuesta_id === encuestaId
+        && p.id_persona === idPersona)) {
+      throw new ErrorDemo('Esa persona no está en la convocatoria de la encuesta.', 404);
+    }
+    return [idPersona];
+  }
   const recibio = (id) => bd.envios.some((e) => e.encuesta_mensaje_id === mensajeId
     && e.id_persona === id && RECIBIDOS_DEMO.includes(e.estado));
   return bd.participaciones.filter((p) => p.encuesta_id === encuestaId)
@@ -5378,8 +5508,13 @@ function contactablesDemo(ids, canal) {
   return { contactables, excluidos };
 }
 
-function previaDemo(encuesta, mensaje, cual) {
-  const ids = publicoDemo(encuesta.id, mensaje.id, cual);
+function previaDemo(encuesta, mensaje, cual, idPersona = null) {
+  const ids = publicoDemo(encuesta.id, mensaje.id, cual, idPersona);
+  // R-SEG.3 — si ya lo recibió, cuándo y en qué estado.
+  const ultimo = idPersona ? estadoDeMensajeDemo(mensaje.id, idPersona) : null;
+  const yaRecibio = ultimo && ['enviado', 'entregado', 'leido'].includes(ultimo.estado)
+    ? { enviado_en: ultimo.enviado_en, estado: ultimo.estado, estado_etiqueta: ultimo.etiqueta }
+    : null;
   const { contactables, excluidos } = contactablesDemo(ids, mensaje.canal);
   const ya = contactables.filter((id) => bd.envios.some((e) => e.encuesta_mensaje_id === mensaje.id
     && e.id_persona === id && RECIBIDOS_DEMO.includes(e.estado)));
@@ -5403,11 +5538,14 @@ function previaDemo(encuesta, mensaje, cual) {
   return {
     urls,
     encuesta_id: encuesta.id, mensaje: mensajeDemo(mensaje), publico: cual,
-    publico_etiqueta: PUBLICOS_DEMO[cual], en_el_publico: ids.length,
+    publico_etiqueta: PUBLICOS_DEMO[cual] || 'Una persona', en_el_publico: ids.length,
+    ya_recibio: yaRecibio,
     recibiran: contactables.length, ya_recibieron: ya.length, excluidos,
     excluidos_total: Object.values(excluidos).reduce((n, v) => n + v, 0),
     etiquetas: MOTIVOS_DE_EXCLUSION_DEMO,
-    avisos: ya.length ? [`${ya.length} persona(s) ya recibieron este mensaje y lo van a recibir `
+    avisos: yaRecibio ? [`Ya lo recibió el ${String(yaRecibio.enviado_en).slice(0, 10)} `
+      + `(${yaRecibio.estado_etiqueta}). Para enviárselo de nuevo hay que confirmarlo.`]
+      : ya.length ? [`${ya.length} persona(s) ya recibieron este mensaje y lo van a recibir `
       + 'de nuevo. Para no repetírselo, elegí «No enviado aún».'] : [],
     motivos, puede_enviar: !motivos.length, _destinatarios: contactables,
     envio_en_curso: ajustesDemo.envioTrabadoDe === mensaje.id ? (() => {
@@ -5423,11 +5561,14 @@ function previaDemo(encuesta, mensaje, cual) {
 /* La copia demo «envía» en el acto y deja el trabajo terminado: la pantalla
    lo sigue igual que a uno de verdad. El primer mensaje que alguien recibe
    lo deja convocado (R-CF.6). */
-function enviarDemo(encuesta, mensaje, cual) {
-  const vista = previaDemo(encuesta, mensaje, cual);
+function enviarDemo(encuesta, mensaje, cual, idPersona = null, confirmarReenvio = false) {
+  const vista = previaDemo(encuesta, mensaje, cual, idPersona);
   if (!vista.puede_enviar) {
     throw new ErrorDemo(`No se puede enviar este mensaje: ${vista.motivos.join(' ')}`, 409,
                         { motivos: vista.motivos });
+  }
+  if (vista.ya_recibio && !confirmarReenvio) {
+    throw new ErrorDemo(vista.avisos[0], 409, { motivo: 'ya_recibio', ya_recibio: vista.ya_recibio });
   }
   const trabajoId = bd.secuencias.trabajo++;
   vista._destinatarios.forEach((id) => {
@@ -5447,6 +5588,7 @@ function enviarDemo(encuesta, mensaje, cual) {
     porcentaje: 100, operacion: 'envio_mensaje', creado_en: ahora(), fallidos: [],
     resumen: { enviados: n, fallidos: 0, salteados: 0, excluidos_al_enviar: 0,
                operacion: 'envio_mensaje', mensaje_id: mensaje.id },
+    publico: cual, individual: cual === 'individual', lanzado_por: 'demo@equipos.com.uy',
   });
   return { trabajo_id: trabajoId, estado: 'encolada', recibiran: n };
 }
@@ -5584,12 +5726,215 @@ function responderConvocatoriaDemo(metodo, partes, cuerpo, consulta) {
   if (partes[4] === 'envio' && metodo === 'POST') {
     const cual = cuerpo.publico || 'no_enviado';
     if (cuerpo.solo_revisar) {
-      const { _destinatarios, ...vista } = previaDemo(encuesta, mensaje, cual);
+      const { _destinatarios, ...vista } = previaDemo(encuesta, mensaje, cual, cuerpo.id_persona);
       return vista;
     }
-    return enviarDemo(encuesta, mensaje, cual);
+    return enviarDemo(encuesta, mensaje, cual, cuerpo.id_persona, !!cuerpo.confirmar_reenvio);
+  }
+  // R-SEG.2 — los lanzamientos, sus destinatarios y su CSV.
+  if (partes[4] === 'lanzamientos') {
+    if (metodo === 'GET' && partes.length === 5) return { items: lanzamientosDemo(mensaje) };
+    const lanzamiento = lanzamientosDemo(mensaje).find((l) => String(l.trabajo_id) === partes[5]);
+    if (!lanzamiento) throw new ErrorDemo('No existe ese lanzamiento de este mensaje.', 404);
+    if (metodo === 'GET' && partes.length === 6) {
+      return destinatariosDemo(mensaje, lanzamiento, consulta);
+    }
+    if (metodo === 'POST' && partes[6] === 'csv') {
+      const todos = destinatariosDemo(mensaje, lanzamiento,
+        { estado: (cuerpo.estado || []).join(','), buscar: cuerpo.buscar, por_pagina: 100000 });
+      const lineas = ['id_persona,nombre,celular,estado,ultimo_cambio,motivo',
+        ...todos.items.map((d) => [d.id_persona, d.nombre, d.celular, d.estado_etiqueta,
+          d.actualizado_en, d.motivo_etiqueta || ''].map((v) => `"${String(v ?? '')
+          .replaceAll('"', '""')}"`).join(','))];
+      return { csv: `${lineas.join('\n')}\n`, filas: todos.items.length,
+               nombre: `envio_${mensaje.id}_${lanzamiento.trabajo_id}.csv` };
+    }
+  }
+  // R-SEG.4 — a un número de prueba.
+  if (partes[4] === 'pruebas') {
+    bd.pruebasDeMensaje = bd.pruebasDeMensaje || [];
+    const propias = () => bd.pruebasDeMensaje.filter((x) => x.mensaje_id === mensaje.id);
+    const hoy = () => propias().filter((x) => x.enviado_en.slice(0, 10) === ahora().slice(0, 10)).length;
+    if (metodo === 'POST') {
+      if (mensaje.canal !== 'whatsapp') {
+        throw new ErrorDemo('La prueba es para mensajes de WhatsApp.', 400);
+      }
+      const numero = celularDemo(cuerpo.celular);
+      if (!numero) throw new ErrorDemo('El número no es un celular válido.', 400, { campo: 'celular' });
+      if (hoy() >= TOPE_PRUEBAS_DEMO) {
+        throw new ErrorDemo(`Ya se mandaron ${TOPE_PRUEBAS_DEMO} pruebas de este mensaje hoy.`,
+                            409, { motivo: 'tope_de_pruebas' });
+      }
+      const prueba = { id: bd.pruebasDeMensaje.length + 1, mensaje_id: mensaje.id, celular: numero,
+        nombre: cuerpo.nombre || null, actor: 'demo@equipos.com.uy', enviado_en: ahora(),
+        actualizado_en: ahora(), estado: 'aceptado', estado_etiqueta: 'Enviado', error: null,
+        motivo_etiqueta: null };
+      bd.pruebasDeMensaje.push(prueba);
+      return { ...prueba, avisos: [], restantes_hoy: TOPE_PRUEBAS_DEMO - hoy() };
+    }
+    return { items: propias().slice().reverse(), tope_diario: TOPE_PRUEBAS_DEMO,
+             restantes_hoy: TOPE_PRUEBAS_DEMO - hoy() };
   }
   return undefined;
+}
+
+/* R-SEG.1 (D102) — el estado de una persona con un mensaje es el de su
+   último envío. Las etiquetas y los motivos son los del servidor
+   (`mensajes.ESTADOS_DE_SEGUIMIENTO`, `mensajes.MOTIVOS_DE_META`). */
+const ESTADOS_DE_SEGUIMIENTO_DEMO = {
+  no_enviado: 'No enviado', enviado: 'Enviado', entregado: 'Entregado', leido: 'Leído',
+  fallido: 'Con error',
+};
+const SEGUIMIENTO_DEMO = { aceptado: 'enviado', entregado: 'entregado', leido: 'leido',
+                           fallido: 'fallido' };
+const MOTIVOS_DE_META_DEMO = {
+  131026: 'El número no tiene WhatsApp (o no aceptó las condiciones de WhatsApp)',
+  131049: 'Meta no lo entregó para cuidar la experiencia del usuario',
+  131047: 'Pasaron más de 24 h desde el último mensaje de la persona',
+};
+const TOPE_PRUEBAS_DEMO = 10;
+
+function motivoDemo(envio) {
+  const codigo = envio.error_codigo ? String(envio.error_codigo) : null;
+  return codigo && MOTIVOS_DE_META_DEMO[codigo] ? [codigo, MOTIVOS_DE_META_DEMO[codigo]]
+    : ['otro', envio.error || 'Error sin código de Meta'];
+}
+
+function estadoDeMensajeDemo(mensajeId, idPersona) {
+  const propios = bd.envios.filter((e) => e.encuesta_mensaje_id === mensajeId
+    && e.id_persona === idPersona);
+  if (!propios.length) return { estado: 'no_enviado', etiqueta: 'No enviado' };
+  const ultimo = propios[propios.length - 1];
+  const estado = SEGUIMIENTO_DEMO[ultimo.estado] || ultimo.estado;
+  const salida = { estado, etiqueta: ESTADOS_DE_SEGUIMIENTO_DEMO[estado],
+                   enviado_en: ultimo.enviado_en,
+                   actualizado_en: ultimo.actualizado_en || ultimo.enviado_en,
+                   envios: propios.length };
+  if (estado === 'fallido') {
+    const [motivo, etiqueta] = motivoDemo(ultimo);
+    Object.assign(salida, { motivo, motivo_etiqueta: etiqueta, error: ultimo.error });
+  }
+  return salida;
+}
+
+/* P1 — Meta dijo que el número no tiene WhatsApp. */
+function sinWhatsappDemo(idPersona) {
+  const ultimo = bd.envios.filter((e) => e.id_persona === idPersona && e.canal === 'whatsapp')
+    .slice(-1)[0];
+  return ultimo && ultimo.estado === 'fallido' && String(ultimo.error_codigo) === '131026'
+    ? { detectado_en: ultimo.actualizado_en || ultimo.enviado_en,
+        motivo: MOTIVOS_DE_META_DEMO[131026] } : null;
+}
+
+/* R-SEG.2 — los envíos de un mensaje agrupados por trabajo; lo de antes del
+   seguimiento (sin trabajo) es «anteriores». */
+function lanzamientosDemo(mensaje) {
+  const grupos = new Map();
+  bd.envios.filter((e) => e.encuesta_mensaje_id === mensaje.id).forEach((e) => {
+    const clave = e.trabajo_id ?? 'anteriores';
+    if (!grupos.has(clave)) grupos.set(clave, []);
+    grupos.get(clave).push(e);
+  });
+  return [...grupos.entries()].map(([clave, envios]) => {
+    const trabajo = bd.trabajos.find((t) => t.trabajo_id === clave);
+    const por = {};
+    envios.forEach((e) => {
+      const estado = SEGUIMIENTO_DEMO[e.estado] || e.estado;
+      por[estado] = (por[estado] || 0) + 1;
+    });
+    return {
+      trabajo_id: clave, creado_en: trabajo?.creado_en || null,
+      estado: trabajo?.estado || null, lanzado_por: trabajo?.lanzado_por || null,
+      publico: trabajo?.publico || null,
+      publico_etiqueta: trabajo?.individual ? 'Una persona'
+        : PUBLICOS_DEMO[trabajo?.publico] || null,
+      individual: !!trabajo?.individual,
+      destinatarios: new Set(envios.map((e) => e.id_persona)).size,
+      registrados: envios.length, por_estado: por,
+    };
+  }).sort((a, b) => String(b.creado_en || '').localeCompare(String(a.creado_en || '')));
+}
+
+function destinatariosDemo(mensaje, lanzamiento, consulta = {}) {
+  const estados = consulta.estado ? String(consulta.estado).split(',').filter(Boolean) : [];
+  const texto = String(consulta.buscar || '').toLowerCase();
+  const todas = bd.envios.filter((e) => e.encuesta_mensaje_id === mensaje.id
+    && (e.trabajo_id ?? 'anteriores') === lanzamiento.trabajo_id);
+  const filas = todas.map((e) => {
+    const persona = bd.personas.find((x) => x.id_persona === e.id_persona) || {};
+    const estado = SEGUIMIENTO_DEMO[e.estado] || e.estado;
+    const [motivo, etiqueta] = estado === 'fallido' ? motivoDemo(e) : [null, null];
+    return { id_persona: e.id_persona, nombre: persona.nombre || null,
+             celular: persona.celular || null,
+             contacto: mensaje.canal === 'correo' ? persona.email : persona.celular,
+             estado, estado_etiqueta: ESTADOS_DE_SEGUIMIENTO_DEMO[estado],
+             enviado_en: e.enviado_en, actualizado_en: e.actualizado_en || e.enviado_en,
+             error: estado === 'fallido' ? e.error : null, motivo, motivo_etiqueta: etiqueta };
+  }).filter((d) => (!estados.length || estados.includes(d.estado))
+    && (!texto || String(d.nombre || '').toLowerCase().includes(texto)
+      || String(d.celular || '').includes(texto.replace(/\D/g, '') || '\u0000')));
+  const porPagina = Number(consulta.por_pagina) || 50;
+  const pagina = Number(consulta.pagina) || 1;
+  const grupos = {};
+  filas.filter((d) => d.estado === 'fallido').forEach((d) => {
+    grupos[d.motivo] = grupos[d.motivo] || { motivo: d.motivo, etiqueta: d.motivo_etiqueta,
+                                             personas: 0 };
+    grupos[d.motivo].personas += 1;
+  });
+  const por = {};
+  todas.forEach((e) => {
+    const estado = SEGUIMIENTO_DEMO[e.estado] || e.estado;
+    por[estado] = (por[estado] || 0) + 1;
+  });
+  return {
+    mensaje: { id: mensaje.id, nombre: mensaje.nombre, canal: mensaje.canal },
+    trabajo_id: lanzamiento.trabajo_id,
+    items: filas.slice((pagina - 1) * porPagina, pagina * porPagina),
+    total: filas.length, pagina, por_pagina: porPagina,
+    paginas: Math.max(1, Math.ceil(filas.length / porPagina)),
+    por_estado: por, fallidos_por_motivo: Object.values(grupos),
+    celular_completo: true, estados: ESTADOS_DE_SEGUIMIENTO_DEMO,
+  };
+}
+
+/* R-CON.1 — una definición de consulta en palabras, como
+   `descripcion_consulta.describir`. */
+const OPERADOR_EN_PALABRAS_DEMO = {
+  eq: 'es', ne: 'no es', in: 'es alguno de:', not_in: 'no es ninguno de:',
+  lt: 'es menor que', lte: 'es hasta', gt: 'es mayor que', gte: 'es desde', contiene: 'contiene',
+};
+
+function describirDefinicionDemo(definicion) {
+  const criterios = ((definicion || {}).criterios || []).map((c) => {
+    if (c.tipo === 'semantico') return { texto: `Dijo algo sobre «${c.texto}»`, vigente: true };
+    if (['encuesta', 'cliente', 'tematica', 'participacion'].includes(c.dimension)) {
+      const encuesta = c.dimension === 'encuesta'
+        ? bd.encuestas.find((e) => e.id === Number(c.valor)) : null;
+      if (c.dimension === 'encuesta' && !encuesta) {
+        return { texto: c.etiqueta || `La encuesta ${c.valor}`, vigente: false,
+                 motivo: `La encuesta ${c.valor} ya no existe.` };
+      }
+      return { texto: c.etiqueta || `${c.dimension} ${c.valor}`, vigente: true };
+    }
+    const atributo = (bd.atributos || []).find((a) => a.clave === c.dimension);
+    const valores = Array.isArray(c.valor) ? c.valor : [c.valor];
+    const categorias = Object.fromEntries((atributo?.categorias || [])
+      .map((x) => [x.clave, x.etiqueta]));
+    const faltan = Object.keys(categorias).length
+      ? valores.filter((v) => !(String(v) in categorias)) : [];
+    let palabras = OPERADOR_EN_PALABRAS_DEMO[c.operador || 'eq'] || c.operador;
+    if (valores.length === 1 && c.operador === 'in') palabras = 'es';
+    if (valores.length === 1 && c.operador === 'not_in') palabras = 'no es';
+    const texto = `${atributo?.etiqueta || c.dimension} ${palabras} ${valores
+      .map((v) => categorias[v] || v).join(', ')}`;
+    if (!atributo && c.dimension !== 'edad') {
+      return { texto, vigente: false, motivo: `El atributo «${c.dimension}» ya no existe en el catálogo.` };
+    }
+    return faltan.length ? { texto, vigente: false, motivo: `Ya no existe: ${faltan.join(', ')}.` }
+      : { texto, vigente: true };
+  });
+  return { criterios, panel: null, texto: criterios.map((c) => c.texto).join(' · '),
+           vigente: criterios.every((c) => c.vigente) };
 }
 
 /* La Ola 1 de la semilla: su URL de Alchemer, la invitación que se le mandó
@@ -5613,7 +5958,8 @@ function sembrarConvocatoriaDemo() {
     .forEach((p, i) => bd.envios.push({
       encuesta_mensaje_id: invitacion.id, id_persona: p.id_persona, canal: 'whatsapp',
       trabajo_id: null, enviado_en: diasAtras(40), estado: estados[i],
-      error: estados[i] === 'fallido' ? 'El número no tiene WhatsApp (131026).' : null }));
+      error: estados[i] === 'fallido' ? 'El número no tiene WhatsApp (131026).' : null,
+      error_codigo: estados[i] === 'fallido' ? '131026' : null }));
   // D87 — la Ola 3 usó la sección «WhatsApp Flow»: lo enviado quedó migrado
   // a un mensaje con botón de Flow, como lo deja la 0036.
   const movilidad = bd.encuestas.find((e) => e.nombre === 'Ola 3 — Movilidad urbana');
