@@ -430,7 +430,7 @@ def historial_de_estado(conn, encuesta_id):
 
 
 def convocar(conn, encuesta_id, ids_persona=None, todo_el_panel=False,
-             _desde_consulta=False, actor=None, a_mano=False):
+             _desde_consulta=False, actor=None, a_mano=False, reloj=None):
     """Crea las participaciones de la ola.
 
     Gate: nadie sin `contacto_participacion` vigente entra en la convocatoria
@@ -466,13 +466,18 @@ def convocar(conn, encuesta_id, ids_persona=None, todo_el_panel=False,
     # R-LN.2 — quien está en la lista negra no se convoca. El gate ya lo deja
     # afuera (`v_persona_convocable`, boveda/0031); se separa antes para que
     # el resumen diga por qué, y no lo cuente como falta de consentimiento.
-    en_lista_negra = sorted(lista_negra.activas_de(conn, ids_persona))
+    from . import tiempos
+
+    reloj = reloj or tiempos.Reloj()
+    with reloj.etapa("filtrar_lista_negra", personas=len(ids_persona)):
+        en_lista_negra = sorted(lista_negra.activas_de(conn, ids_persona))
     excluidas = set(en_lista_negra)
     ids_persona = [i for i in ids_persona if i not in excluidas]
 
-    habilitadas, bloqueadas = consentimiento.filtrar_con_consentimiento(
-        conn, ids_persona, consentimiento.CONTACTO
-    )
+    with reloj.etapa("filtrar_consentimiento", personas=len(ids_persona)):
+        habilitadas, bloqueadas = consentimiento.filtrar_con_consentimiento(
+            conn, ids_persona, consentimiento.CONTACTO
+        )
 
     # D100 · R-AUD.1 — **una** sentencia para todas: con una por persona,
     # unos cientos de viajes a la base por el conector de VPC pasaban el
@@ -480,17 +485,18 @@ def convocar(conn, encuesta_id, ids_persona=None, todo_el_panel=False,
     # conexiones de la bóveda. No vuelvan al bucle.
     nuevas = 0
     if habilitadas:
-        nuevas = db.ejecutar(
-            conn,
-            """
-            insert into participacion (encuesta_id, id_persona, convocado)
-            select %s, unnest(%s::uuid[]), true
-            on conflict (encuesta_id, id_persona) do update
-                  set convocado = true, convocado_en = now()
-                where not participacion.convocado
-            """,
-            (encuesta_id, habilitadas),
-        )
+        with reloj.etapa("insertar", personas=len(habilitadas)):
+            nuevas = db.ejecutar(
+                conn,
+                """
+                insert into participacion (encuesta_id, id_persona, convocado)
+                select %s, unnest(%s::uuid[]), true
+                on conflict (encuesta_id, id_persona) do update
+                      set convocado = true, convocado_en = now()
+                    where not participacion.convocado
+                """,
+                (encuesta_id, habilitadas),
+            )
     if encuesta["estado"] == "borrador" and habilitadas:
         cambiar_estado(conn, encuesta_id, "en_campo", actor=actor)
 
@@ -603,11 +609,17 @@ def agregar_panelistas(conn, encuesta_id, texto, actor=None):
     return {"encuesta_id": encuesta_id, "lineas": detalle, "conteo": conteo,
             "etiquetas": RESULTADOS_DE_AGREGAR}
 
+def _ejecucion_de(resultado, ejecucion_id=None):
+    """El `ejecucion_id` de la consulta: el que vino en el cuerpo o el del
+    diagnóstico del resultado que la pantalla manda entero."""
+    return ejecucion_id or ((resultado or {}).get("diagnostico") or {}).get("ejecucion_id")
+
+
 def _seleccion_de_la_consulta(conn, resultado, definicion, cantidad=None,
-                              segmento_completo=False):
+                              segmento_completo=False, ejecucion_id=None, reloj=None):
     """R-ALE.3 / R-AU.2 — a quiénes toma una encuesta de una consulta.
 
-    Devuelve `(ids, modo, semilla)`, en el orden de la selección:
+    Devuelve `(ids, modo, semilla, aviso)`, en el orden de la selección:
 
     * `segmento_completo` (solo sin criterios semánticos): todo el segmento,
       no solo lo que se mostró, en el orden del sorteo.
@@ -617,8 +629,15 @@ def _seleccion_de_la_consulta(conn, resultado, definicion, cantidad=None,
       nombre.
     * una semántica: la selección vigente, la sorteada o la del ranking según
       el modo elegido; con `cantidad`, sus primeras `cantidad`.
+
+    D106 · R-LEN.5 — en una demográfica, el segmento es **el que guardó la
+    ejecución** (`segmento_guardado`): agregar no vuelve a correr la consulta
+    y agrega lo que se vio. Vencido o ajeno a esta definición, se recalcula
+    una vez y `aviso` lo dice.
     """
-    from . import consultas, demografia
+    from . import consultas, demografia, segmento_guardado, tiempos
+
+    reloj = reloj or tiempos.Reloj()
 
     resultado = resultado or {}
     seleccion = resultado.get("seleccion") or {}
@@ -642,15 +661,29 @@ def _seleccion_de_la_consulta(conn, resultado, definicion, cantidad=None,
                 "Todo el segmento solo se puede tomar de una consulta sin criterios "
                 "semánticos: en una semántica la selección es la que se verificó.",
                 {"motivo": "segmento_con_semanticos"})
-        normalizada = consultas.normalizar_definicion(
-            {**definicion, "criterios": criterios}, conn)
+        with reloj.etapa("resolver_criterios"):
+            normalizada = consultas.normalizar_definicion(
+                {**definicion, "criterios": criterios}, conn)
         semilla = semilla or consultas.nueva_semilla()
-        ids = demografia.ids_del_segmento(
-            conn, [c for c in normalizada["criterios"] if c["tipo"] == "demografico"],
-            panel_id=normalizada["panel_id"], semilla=semilla,
-            limite=None if segmento_completo else cantidad)
+        normalizada["semilla"] = semilla
+        normalizada["finalidad"] = definicion.get("finalidad")
+        demograficos = [c for c in normalizada["criterios"] if c["tipo"] == "demografico"]
+        limite = None if segmento_completo else cantidad
+        with reloj.etapa("seleccion") as etapa:
+            estado, aviso, calculados = segmento_guardado.resolver(
+                conn, _ejecucion_de(resultado, ejecucion_id), normalizada,
+                lambda: demografia.ids_ordenados(
+                    conn, demograficos, normalizada["panel_id"], normalizada["finalidad"],
+                    semilla=semilla))
+            if calculados is None:
+                ids = segmento_guardado.ids(conn, _ejecucion_de(resultado, ejecucion_id),
+                                            0, limite)
+            else:
+                ids = calculados if limite is None else calculados[:limite]
+            etapa.update(personas=len(ids), origen=(
+                "guardado" if calculados is None and aviso is None else "recalculado"))
         return (ids, consultas.SEGMENTO_COMPLETO if segmento_completo
-                else consultas.ALEATORIO, semilla)
+                else consultas.ALEATORIO, semilla, aviso)
 
     ids = list(dict.fromkeys(str(item["id_persona"]) for item in resultado.get("items") or []
                              if item.get("id_persona")))
@@ -658,7 +691,7 @@ def _seleccion_de_la_consulta(conn, resultado, definicion, cantidad=None,
         ids = ids[:cantidad]
     modo = seleccion.get("modo") or (consultas.ALEATORIO if not semanticos
                                      else consultas.RANKING)
-    return ids, modo, semilla
+    return ids, modo, semilla, None
 
 
 def huella_de_audiencia(encuesta_id, via, modo, semilla, ids):
@@ -679,7 +712,7 @@ def _paso_registrado(fila):
 
 
 def _sumar_audiencia(conn, encuesta, ids, modo, semilla, definicion, via, actor=None,
-                     pedidas=None, fue_semantica=False):
+                     pedidas=None, fue_semantica=False, reloj=None):
     """Suma a la audiencia, por **el mismo camino que convocar** (lista negra
     y consentimiento de contacto), a quienes no estaban, y deja el paso
     registrado en `encuesta_audiencia_agregado`: quién, cuándo, la definición
@@ -699,12 +732,12 @@ def _sumar_audiencia(conn, encuesta, ids, modo, semilla, definicion, via, actor=
     with conn.transaction():
         return _sumar_audiencia_en_transaccion(
             conn, encuesta, ids, modo, semilla, definicion, via, actor=actor,
-            pedidas=pedidas, fue_semantica=fue_semantica, huella=huella)
+            pedidas=pedidas, fue_semantica=fue_semantica, huella=huella, reloj=reloj)
 
 
 def _sumar_audiencia_en_transaccion(conn, encuesta, ids, modo, semilla, definicion, via,
                                     actor=None, pedidas=None, fue_semantica=False,
-                                    huella=None):
+                                    huella=None, reloj=None):
     import json
 
     from . import auditoria
@@ -721,7 +754,7 @@ def _sumar_audiencia_en_transaccion(conn, encuesta, ids, modo, semilla, definici
                     "sin_consentimiento": [], "en_lista_negra": 0}
     if nuevos:
         convocatoria = convocar(conn, encuesta["id"], nuevos, _desde_consulta=True,
-                                actor=actor)
+                                actor=actor, reloj=reloj)
     excluidas = {
         "ya_estaban": len(ya),
         "en_lista_negra": convocatoria["en_lista_negra"],
@@ -780,9 +813,12 @@ def crear_desde_consulta(conn, nombre, resultado, actor=None, fecha_campo=None,
     crear un panel desde ella (R3.11), un momento en que la consulta deja de
     ser una pregunta: queda registrado como reidentificación.
     """
-    ids, modo, semilla = _seleccion_de_la_consulta(
+    from . import tiempos
+
+    reloj = tiempos.Reloj()
+    ids, modo, semilla, aviso = _seleccion_de_la_consulta(
         conn, resultado, definicion, cantidad=cantidad,
-        segmento_completo=segmento_completo)
+        segmento_completo=segmento_completo, reloj=reloj)
     if not ids:
         raise DatosInvalidos(
             "El resultado no tiene ningún individuo, así que no hay audiencia "
@@ -796,7 +832,8 @@ def crear_desde_consulta(conn, nombre, resultado, actor=None, fecha_campo=None,
     paso = _sumar_audiencia(
         conn, encuesta, ids, modo, semilla,
         definicion or (resultado or {}).get("definicion"), "crear_desde_consulta",
-        actor=actor, pedidas=cantidad, fue_semantica=fue_semantica)
+        actor=actor, pedidas=cantidad, fue_semantica=fue_semantica, reloj=reloj)
+    tiempos.registrar("audiencia", reloj, via="crear_desde_consulta", personas=len(ids))
     return {
         **obtener(conn, encuesta["id"], completa=True),
         "audiencia": {
@@ -806,6 +843,7 @@ def crear_desde_consulta(conn, nombre, resultado, actor=None, fecha_campo=None,
             "en_lista_negra": paso["excluidas"]["en_lista_negra"],
             "no_encontrados": paso["excluidas"]["no_encontrados"],
             "modo": modo, "semilla": semilla,
+            "aviso": aviso,
         },
         "registrado_como_reidentificacion": fue_semantica,
     }
@@ -813,7 +851,7 @@ def crear_desde_consulta(conn, nombre, resultado, actor=None, fecha_campo=None,
 
 def agregar_audiencia_desde_consulta(conn, encuesta_id, resultado, definicion=None,
                                      actor=None, cantidad=None, segmento_completo=False,
-                                     encolador=None):
+                                     encolador=None, ejecucion_id=None):
     """R-AU.2 (D90) — «Agregar a la encuesta X» desde el resultado de una
     consulta: una cantidad (sorteada con semilla, o según el modo elegido en
     una semántica) o todo el segmento (sin criterios semánticos).
@@ -828,24 +866,32 @@ def agregar_audiencia_desde_consulta(conn, encuesta_id, resultado, definicion=No
                         "Reabrila primero.", {"motivo": "encuesta_cerrada"})
     if encuesta["panel_id"]:
         _exigir_panel_activo(conn, encuesta["panel_id"])
-    ids, modo, semilla = _seleccion_de_la_consulta(
+    from . import tiempos
+
+    reloj = tiempos.Reloj()
+    ids, modo, semilla, aviso = _seleccion_de_la_consulta(
         conn, resultado, definicion, cantidad=cantidad,
-        segmento_completo=segmento_completo)
+        segmento_completo=segmento_completo, ejecucion_id=ejecucion_id, reloj=reloj)
     if not ids:
         raise DatosInvalidos("La selección no tiene ninguna persona para agregar.")
     definicion = definicion or (resultado or {}).get("definicion")
     fue_semantica = _fue_semantica(resultado, definicion)
     if encolador is not None and len(ids) > umbral_de_audiencia_diferida():
         # D100 · R-AUD.3 — lo grande, en segundo plano.
-        return encolar_audiencia(conn, encuesta, ids, modo, semilla, definicion,
-                                 "agregar_desde_consulta", actor=actor, pedidas=cantidad,
-                                 fue_semantica=fue_semantica, encolador=encolador)
+        diferido = encolar_audiencia(conn, encuesta, ids, modo, semilla, definicion,
+                                     "agregar_desde_consulta", actor=actor, pedidas=cantidad,
+                                     fue_semantica=fue_semantica, encolador=encolador)
+        tiempos.registrar("audiencia", reloj, via="agregar_desde_consulta",
+                          personas=len(ids), diferido=True)
+        return {**diferido, "aviso": aviso}
     paso = _sumar_audiencia(
         conn, encuesta, ids, modo, semilla, definicion, "agregar_desde_consulta",
-        actor=actor, pedidas=cantidad, fue_semantica=fue_semantica)
-    return {"encuesta_id": encuesta_id, **paso,
-            "etiquetas": MOTIVOS_DE_AUDIENCIA,
-            **conteos(conn, encuesta_id)}
+        actor=actor, pedidas=cantidad, fue_semantica=fue_semantica, reloj=reloj)
+    with reloj.etapa("conteos"):
+        cuentas = conteos(conn, encuesta_id)
+    tiempos.registrar("audiencia", reloj, via="agregar_desde_consulta", personas=len(ids))
+    return {"encuesta_id": encuesta_id, **paso, "aviso": aviso,
+            "etiquetas": MOTIVOS_DE_AUDIENCIA, **cuentas}
 
 
 # ── D100 · R-AUD.3 · Un agregado grande, en segundo plano ────────────

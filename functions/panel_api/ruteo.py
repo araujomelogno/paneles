@@ -916,7 +916,10 @@ def agregar_audiencia(ctx, actor, params, cuerpo, consulta):
         cantidad=cuerpo.get("cantidad"),
         segmento_completo=_bandera(cuerpo.get("segmento_completo")),
         # D100 · R-AUD.3 — por encima del umbral, en segundo plano.
-        encolador=ctx.encolador_audiencia)
+        encolador=ctx.encolador_audiencia,
+        # D106 · R-LEN.5 — el segmento guardado de la ejecución, sin
+        # recalcular. Si no viene, se toma del diagnóstico del resultado.
+        ejecucion_id=cuerpo.get("ejecucion_id"))
     ctx.boveda.commit()
     return (202 if salida.get("diferido") else 200), salida
 
@@ -1523,7 +1526,9 @@ def composicion_de_consulta(ctx, actor, params, cuerpo, consulta):
     salida = composicion.composicion_de_consulta(
         ctx.boveda, definicion=definicion, ids_persona=cuerpo.get("ids_persona"),
         dimensiones=dimensiones or None, cruce_de=cruce_de or None,
-        umbral=cuerpo.get("umbral_pp"), cantidad=_entero(cuerpo.get("cantidad")))
+        umbral=cuerpo.get("umbral_pp"), cantidad=_entero(cuerpo.get("cantidad")),
+        # D106 · R-LEN.3 — el segmento guardado de la ejecución.
+        ejecucion_id=cuerpo.get("ejecucion_id"))
     salida["vistas_de_cruce"] = composicion.VISTAS_DE_CRUCE
     return 200, salida
 

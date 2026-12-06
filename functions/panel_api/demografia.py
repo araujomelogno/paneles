@@ -430,6 +430,7 @@ def condiciones(criterios, alias="p", catalogo_por_clave=None, momento=None):
     a antes.
     """
     fragmentos, parametros = [], []
+    de_atributo = []   # (dimension, interno, argumentos): se resuelven juntos al final
     for criterio in criterios:
         dimension = criterio["dimension"]
         if dimension == DIMENSION_TEMATICA:
@@ -493,23 +494,63 @@ def condiciones(criterios, alias="p", catalogo_por_clave=None, momento=None):
             tipo = "numeric[]" if numerica else "text[]"
             negado = "not " if operador == "not_in" else ""
             interno = f"{negado}({columna} = any(%s::{tipo}))"
-            argumentos = [dimension, list(valor)]
+            argumentos = [list(valor)]
         elif operador in OPERADORES_TEXTO:
             interno = "va.valor ilike %s"
-            argumentos = [dimension, f"%{valor}%"]
+            argumentos = [f"%{valor}%"]
         else:
             interno = f"{columna} {OPERADORES[operador]} %s"
-            argumentos = [dimension, valor]
+            argumentos = [valor]
+        de_atributo.append((dimension, interno, argumentos))
 
-        fragmentos.append(
-            f"exists (select 1 from "
-            f"f_atributo_persona(coalesce(%s::timestamptz, now())) va "
-            f"where va.id_persona = {alias}.id_persona and va.atributo = %s "
-            f"and {interno})"
-        )
-        parametros.append(momento)
+    if de_atributo:
+        fragmento, argumentos = _condicion_atributos(de_atributo, alias, momento)
+        fragmentos.append(fragmento)
         parametros.extend(argumentos)
     return fragmentos, parametros
+
+
+def _condicion_atributos(de_atributo, alias, momento):
+    """D106 · R-LEN.2 — todos los criterios de atributo en **una** pasada.
+
+    Cada criterio era un `exists (select … from f_atributo_persona(…) va
+    where va.id_persona = p.id_persona …)`. La función es `security definer`
+    desde la `0014`, y Postgres **no expande en línea** una función así: el
+    planificador la ve como una caja que devuelve 1.000 filas, estima que el
+    filtro deja una y arma un *nested loop* que vuelve a recorrer el
+    resultado entero de la función **por cada persona**. Con 5.000 personas
+    eran 10 segundos por criterio, y la composición repetía el segmento seis
+    veces.
+
+    Acá la función se lee una vez, se agrupa por persona y cada criterio es
+    un `bool_or`: «tiene **alguna** fila del atributo que cumple», que es
+    exactamente lo que decía el `exists`. Lo que no cambia:
+
+    * los operadores siguen **adentro** (`ne` y `not_in` exigen tener el
+      valor y que sea distinto: quien no tiene el dato no entra);
+    * un valor nulo no cumple ninguna comparación (`bool_or` ignora los
+      nulos, y un `having` nulo descarta);
+    * la precedencia de la edad y el tramo sigue siendo la de
+      `f_atributo_persona`, la única implementación.
+
+    No vuelvan a un `exists` correlacionado contra la función: una prueba
+    mira que el plan la recorra una sola vez.
+    """
+    condiciones_sql, argumentos = [], []
+    for dimension, interno, valores in de_atributo:
+        condiciones_sql.append(f"bool_or(va.atributo = %s and {interno})")
+        argumentos.append(dimension)
+        argumentos.extend(valores)
+    fragmento = (
+        f"{alias}.id_persona in ("
+        f"select va.id_persona "
+        f"from f_atributo_persona(coalesce(%s::timestamptz, now())) va "
+        f"where va.atributo = any(%s::text[]) "
+        f"group by va.id_persona "
+        f"having {' and '.join(condiciones_sql)})"
+    )
+    dimensiones = list(dict.fromkeys(d for d, _, _ in de_atributo))
+    return fragmento, [momento, dimensiones] + argumentos
 
 
 def _sql_segmento(criterios, panel_id=None, finalidad=None, solo_ids=True,
@@ -601,8 +642,36 @@ def contar_segmento(conn, criterios, panel_id=None, finalidad=None):
     return fila["n"]
 
 
+def ids_ordenados(conn, criterios, panel_id=None, finalidad=None, semilla=None):
+    """D106 · R-LEN.2 — el segmento entero, **una sola vez** y ya ordenado:
+    por el sorteo con `semilla`, por nombre sin ella. De acá salen el total,
+    la página y el segmento que se guarda con la ejecución."""
+    sql, parametros = _sql_segmento(criterios, panel_id, finalidad, solo_ids=True,
+                                    catalogo_por_clave=catalogo(conn))
+    if semilla:
+        sql += f" order by {ORDEN_DE_SORTEO}"
+        parametros.append(semilla)
+    else:
+        sql += " order by p.nombre nulls last, p.id_persona"
+    return [str(f["id_persona"]) for f in db.todas(conn, sql, tuple(parametros))]
+
+
+def datos_de(conn, ids):
+    """Nombre, correo y demografía de unas personas, en el orden de `ids`.
+    Es la página que se muestra: no vuelve a evaluar el segmento."""
+    if not ids:
+        return []
+    filas = db.todas(conn, """
+        select p.id_persona, p.nombre, p.email, d.sexo, d.localidad, d.tramo_etario, d.edad
+          from persona p
+          left join v_demografia d on d.id_persona = p.id_persona
+         where p.id_persona = any(%s::uuid[])""", ([str(i) for i in ids],))
+    por_id = {str(f["id_persona"]): f for f in filas}
+    return [por_id[i] for i in ids if i in por_id]
+
+
 def consultar(conn, criterios, panel_id=None, finalidad=None,
-              limite=200, desplazamiento=0, semilla=None):
+              limite=200, desplazamiento=0, semilla=None, reloj=None):
     """Consulta puramente demográfica. **No toca el store semántico.**
 
     Devuelve las personas del segmento con sus datos de contacto: es una
@@ -615,22 +684,32 @@ def consultar(conn, criterios, panel_id=None, finalidad=None,
     el nombre está asociado al sexo y a la generación, y ese sesgo pasaba
     directo a la audiencia de una encuesta creada desde el resultado. Sin
     semilla, el orden de siempre (por nombre), para quien lo pida.
+
+    D106 · R-LEN.2 — el segmento se evalúa **una** vez (`ids_ordenados`): el
+    total es su largo y la página, una porción. Antes se contaba en una
+    sentencia y se paginaba en otra, y las dos recorrían todo. Devuelve
+    además `ids_segmento` (todos, en orden) para que quien ejecuta lo guarde
+    con la ejecución; quien arma la respuesta lo saca.
     """
-    por_clave = catalogo(conn)
-    criterios = [
-        normalizar_criterio(c, dimensiones=set(por_clave) | set(DIMENSIONES_BASE),
-                            catalogo_por_clave=por_clave)
-        for c in (criterios or [])
-    ]
-    sql, parametros = _sql_segmento(criterios, panel_id, finalidad, solo_ids=False,
-                                    catalogo_por_clave=por_clave)
-    total = contar_segmento(conn, criterios, panel_id, finalidad)
-    if semilla:
-        sql += f" order by {ORDEN_DE_SORTEO} limit %s offset %s"
-        filas = db.todas(conn, sql, tuple(parametros) + (semilla, limite, desplazamiento))
-    else:
-        sql += " order by p.nombre nulls last limit %s offset %s"
-        filas = db.todas(conn, sql, tuple(parametros) + (limite, desplazamiento))
+    import time
+
+    from . import tiempos
+
+    reloj = reloj or tiempos.Reloj()
+    with reloj.etapa("resolver_criterios"):
+        por_clave = catalogo(conn)
+        criterios = [
+            normalizar_criterio(c, dimensiones=set(por_clave) | set(DIMENSIONES_BASE),
+                                catalogo_por_clave=por_clave)
+            for c in (criterios or [])
+        ]
+    desde = time.perf_counter()
+    todos = ids_ordenados(conn, criterios, panel_id, finalidad, semilla=semilla)
+    reloj.marca("segmento_y_sorteo" if semilla else "segmento_por_nombre", desde,
+                personas=len(todos))
+    pagina = todos[desplazamiento:desplazamiento + limite]
+    with reloj.etapa("datos_de_la_pagina", personas=len(pagina)):
+        filas = datos_de(conn, pagina)
     return {
         "tipo": "demografica",
         "store": "boveda",
@@ -638,7 +717,8 @@ def consultar(conn, criterios, panel_id=None, finalidad=None,
         "criterios": criterios,
         "panel_id": panel_id,
         "finalidad_exigida": finalidad,
-        "total": total,
+        "total": len(todos),
+        "ids_segmento": todos,
         "items": [
             {
                 "id_persona": str(f["id_persona"]),

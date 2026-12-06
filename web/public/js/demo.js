@@ -11,6 +11,8 @@
 
 const VERSION = window.VERSION_CONSENTIMIENTO || 'consentimiento-2026-01';
 
+// D106 — los segmentos guardados de las consultas demográficas, por ejecución.
+const segmentosDemo = new Map();
 const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
   : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
       const r = (Math.random() * 16) | 0;
@@ -692,7 +694,9 @@ const CATALOGO_ALCHEMER_DEMO = [
    pedidos que llaman a Alchemer, como un corte de 60 s. */
 export const ajustesDemo = { alchemerLento: false, audienciaDiferidaDesde: 2000,
   // D101 — el id de un mensaje cuyo envío quedó trabado (como el trabajo 40).
-  envioTrabadoDe: null };
+  envioTrabadoDe: null,
+  // D106 — milisegundos que tarda la composición del resultado (0: lo de siempre).
+  composicionLentaMs: 0 };
 
 function trabajoTrabadoDemo(mensaje) {
   let t = bd.trabajos.find((x) => x.destino.tipo === 'mensaje' && x.destino.id === mensaje.id
@@ -2781,12 +2785,28 @@ export async function responder(metodo, camino, cuerpo = {}, consulta = {}) {
      Fase 2
      ══════════════════════════════════════════════════════════════ */
 
-  if (clave === 'POST /consultas/composicion') return composicionDeConsultaDemo(cuerpo || {});
+  if (clave === 'POST /consultas/composicion') {
+    // D106 — para probar la espera de la pantalla: una composición lenta.
+    if (ajustesDemo.composicionLentaMs) {
+      await new Promise((r) => setTimeout(r, ajustesDemo.composicionLentaMs));
+    }
+    return composicionDeConsultaDemo(cuerpo || {});
+  }
 
   if (clave === 'POST /consultas') {
     // R-LN.2 — marcados, no ocultos (la demo es admin: ve el motivo).
     const salida = correrConsulta(cuerpo);
     (salida.items || []).forEach((i) => { i.lista_negra = listaNegraDe(i.id_persona); });
+    // D106 — la demográfica guarda su segmento con la ejecución: la
+    // composición lo lee por `ejecucion_id` en lugar de recalcularlo.
+    if (salida.tipo === 'demografica' && salida.diagnostico) {
+      const ejecucionId = uuid();
+      const todo = correrConsulta({ ...cuerpo, semilla: salida.seleccion.semilla,
+                                    limite: 100000, pagina: 1 });
+      segmentosDemo.set(ejecucionId, todo.items.map((i) => i.id_persona));
+      salida.diagnostico.ejecucion_id = ejecucionId;
+      salida.segmento_guardado = { guardado: true, vigencia_minutos: 120 };
+    }
     return salida;
   }
 
@@ -5055,10 +5075,12 @@ function composicionDeConsultaDemo(cuerpo) {
   if (!definicion.semilla) {
     throw new ErrorDemo('Falta la semilla del resultado que se ve.', 400, { campo: 'semilla' });
   }
-  const todo = correrConsulta({ ...definicion, limite: 100000, pagina: 1 });
+  const guardado = segmentosDemo.get(cuerpo.ejecucion_id);
+  const ids = guardado || correrConsulta({ ...definicion, limite: 100000, pagina: 1 })
+    .items.map((i) => i.id_persona);
   const limite = Number(definicion.limite) || 50;
   const pagina = Number(definicion.pagina) || 1;
-  const segmento = todo.items.map((i) => persona(i.id_persona)).filter(Boolean);
+  const segmento = ids.map(persona).filter(Boolean);
   const muestra = segmento.slice((pagina - 1) * limite, pagina * limite);
   const comparacion = dimensiones.map((d) => {
     const seg = contar(segmento, d);
@@ -5086,7 +5108,12 @@ function composicionDeConsultaDemo(cuerpo) {
     segmento: segmento.length, muestra: muestra.length,
     muestra_desde: (pagina - 1) * limite + 1, umbral_pp: umbral, comparacion,
     se_apartan: comparacion.reduce((n, d) => n + d.se_apartan, 0),
-    avisos: ['La muestra es la página que se ve del sorteo, con su semilla.'],
+    segmento_origen: guardado ? 'guardado' : 'recalculado',
+    avisos: [
+      ...(cuerpo.ejecucion_id && !guardado ? ['No se encontró el segmento guardado de esta '
+        + 'consulta: se volvió a calcular. Puede no coincidir exactamente con lo que se vio.']
+        : []),
+      'La muestra es la página que se ve del sorteo, con su semilla.'],
     cruce: cruceDe(muestra), cruce_segmento: cuerpo.cruce ? cruceDe(segmento) : null,
     vistas_de_cruce: vistas,
   };

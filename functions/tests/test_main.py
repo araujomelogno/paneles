@@ -107,6 +107,8 @@ NO_SON_SECRETOS = frozenset({
     "COMPOSICION_UMBRAL_DIFERENCIA_PP",
     # D105 · R-SEG.4 — cuántos envíos de prueba por mensaje y por día.
     "MENSAJE_PRUEBAS_POR_DIA",
+    # D106 — cuánto vale el segmento guardado de una consulta (120 min).
+    "CONSULTA_SEGMENTO_VIGENCIA_MIN",
     # R-WA.5 (D98) — cuánto se conserva lo de afuera y el aviso crudo. Son
     # plazos de conservación, no credenciales.
     "WHATSAPP_CONSERVAR_AFUERA_DIAS", "WHATSAPP_CONSERVAR_AVISO_DIAS",

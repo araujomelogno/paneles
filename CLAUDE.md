@@ -913,6 +913,37 @@ Desde `SPEC_consultas_y_seguimiento_de_mensajes` (D102 a D105,
   error. Un criterio categórico se elige con casillas y sigue siendo
   `eq`/`in`/`not_in`: no cambien su forma, las consultas guardadas la usan.
 
+## El segmento se calcula una vez
+
+Desde el PEDIDO de consultas lentas (D106, `boveda/0043`): la consulta
+demográfica tardaba de 7 a 37 s y la composición daba 503, porque
+`f_atributo_persona` (`security definer`, nunca en línea) se recorría entera
+**por cada persona**.
+
+- **`f_atributo_persona` se lee una vez por sentencia.** Los criterios de
+  atributo van juntos en `demografia._condicion_atributos` (`group by
+  id_persona having bool_or(…)`), y la composición cuenta todas las
+  dimensiones y el cruce desde una CTE `materialized`
+  (`composicion._VALORES_UNA_VEZ`). No escriban un `exists` correlacionado
+  ni un `join` contra la función por persona: el plan tiene que decir
+  `loops=1` (`scripts/medir_consultas_lentas.py --explain`).
+- **El segmento se evalúa una vez por consulta** (`demografia.ids_ordenados`)
+  y **se guarda con la ejecución** (`consulta_segmento`, en el orden del
+  sorteo). Composición y agregar audiencia lo leen por `ejecucion_id` con
+  `segmento_guardado.resolver`; no lo vuelvan a calcular en otra ruta. Es una
+  caché de 2 horas, no un vínculo: vencido se recalcula una vez **y se
+  avisa**, una definición con otra huella nunca usa el guardado, la baja lo
+  saca en cascada y no cuenta como «otra vida» de una persona. El gate lo
+  sigue aplicando `encuestas.convocar` al agregar.
+- **Un pedido de composición a la vez.** La pantalla cancela el anterior
+  (`AbortController`), espera 400 ms, muestra cuánto lleva y deja de esperar
+  antes que Hosting, con el motivo y **Reintentar**. Un pedido lento nuevo
+  desde una pantalla sigue ese patrón (`api.pedir` con `signal` y
+  `mensajeTiempo`).
+- **Cada pedido lento deja sus tiempos** (`tiempos.Reloj` →
+  `[tiempos] <pedido> {…}`): etapas y números, nunca personas. Una etapa
+  nueva se mide ahí, no con un `print` suelto.
+
 ## Reglas de negocio que el código debe respetar
 
 - No se puede convocar ni incluir en muestreo a una persona sin `consentimiento` **vigente** para la finalidad correspondiente.

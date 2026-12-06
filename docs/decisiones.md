@@ -6316,3 +6316,64 @@ R-SEG.4, `boveda/0042`.
 `web/public/js/paginas/panelistas.js`, `web/public/js/demo.js`. Pruebas:
 `functions/tests/test_spec_consultas_y_seguimiento.py`,
 `functions/tests/test_pantallas_consultas_y_seguimiento.py`.
+
+## D106 · El segmento se calcula una vez, y la pantalla no deja pedidos colgados
+
+`PEDIDO_consultas_lentas` (R-LEN.1 a R-LEN.6), `boveda/0043`.
+
+**La causa.** Desde la `0014`, `f_atributo_persona` es `security definer`, y
+Postgres no expande en línea una función así: la planifica como una caja con la
+estimación por defecto (1.000 filas). Cada criterio de atributo era un
+`exists` correlacionado contra la función, y el planificador elegía recorrerla
+**entera por cada persona** del universo: con 5.000 personas, `loops=4728` y
+1,6 millones de bloques temporales leídos, 10,7 s por evaluación del segmento.
+La consulta lo evaluaba dos veces (contar y paginar), la composición otras
+tantas por dimensión y el agregar una más: de 7 a 37 s por consulta y 503 a
+los 50–70 s en la composición.
+
+- **La función se lee una vez** (`demografia._condicion_atributos`): todos
+  los criterios de atributo en una pasada, `group by id_persona` y
+  `having bool_or(…)` por criterio. En la composición, una CTE
+  `materialized` con los valores del universo (`composicion._VALORES_UNA_VEZ`)
+  alimenta todas las dimensiones y el cruce. La `0043` le da además a la
+  función una estimación del orden real (`rows 100000`) para los demás que
+  la leen; sobrestimar empuja a leerla una vez. Medido con 5.000 personas:
+  segmento de 10.768 ms a 52 ms (`loops=1`), consulta 0,18 s, composición
+  0,27 s, agregar 1.000 personas 0,13 s.
+- **El segmento se evalúa una vez por consulta** (`demografia.ids_ordenados`)
+  y se **guarda con la ejecución** (`consulta_segmento`, en el orden del
+  sorteo). Composición y agregar audiencia lo leen por `ejecucion_id`
+  (`segmento_guardado.resolver`). Además de rápido es coherente: lo que se
+  agrega es lo que se vio.
+- **Es una caché, no un vínculo.** Vence a las 2 horas
+  (`CONSULTA_SEGMENTO_VIGENCIA_MIN`); vencido, se recalcula **una vez**, se
+  vuelve a guardar en la misma ejecución y se avisa. Una definición que no es
+  la de la ejecución (otra huella: criterios demográficos, panel, finalidad,
+  semilla) nunca usa el guardado. La baja lo saca en cascada, no cuenta como
+  «otra vida» al borrar una carga, y lo vencido se borra al guardar el
+  siguiente, sin proceso programado. Guardar no puede tumbar la consulta: si
+  falla, queda `[segmento]` en el log y los lectores recalculan. El gate
+  (consentimiento, lista negra) lo vuelve a aplicar `encuestas.convocar` al
+  agregar, como siempre.
+- **Un pedido de composición a la vez** (`consultas.js`): cada cambio cancela
+  el pedido en curso (`AbortController`) y espera 400 ms a que se dejen de
+  mover los controles; todas las dimensiones y el cruce vuelven en una
+  respuesta. Mientras carga se ve cuánto lleva; si falla, el motivo y
+  **Reintentar**. La pantalla deja de esperar a los 55 s
+  (`consultas.tiempoComposicionMs`), antes que Hosting, para no quedar
+  girando con un 502 sin cuerpo.
+- **Cada pedido mide sus etapas** (`tiempos.Reloj`) y deja una línea
+  `[tiempos] consulta|composicion|audiencia` con `ms_total` y cada etapa:
+  números y nombres, nunca personas. `scripts/medir_consultas_lentas.py`
+  mide las mismas funciones con la definición de una encuesta real, en una
+  transacción `read only`, y con `--explain` imprime el plan del segmento.
+
+**Dónde vive.** `db/boveda/0043_segmento_de_la_ejecucion.sql`,
+`functions/panel_api/demografia.py`, `functions/panel_api/composicion.py`,
+`functions/panel_api/segmento_guardado.py`, `functions/panel_api/tiempos.py`,
+`functions/panel_api/consultas.py`, `functions/panel_api/encuestas.py`,
+`functions/panel_api/ruteo.py`, `web/public/js/api.js`,
+`web/public/js/paginas/consultas.js`, `web/public/js/demo.js`,
+`scripts/medir_consultas_lentas.py`. Pruebas:
+`functions/tests/test_pedido_consultas_lentas.py`,
+`functions/tests/test_pantallas_consultas_lentas.py`.

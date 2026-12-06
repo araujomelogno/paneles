@@ -364,18 +364,62 @@ def _observada(conn, universo, dimension, momento=None):
     filas = db.todas(
         conn,
         f"""
+        {_VALORES_UNA_VEZ}
         select coalesce(va.valor, %s) as categoria,
                count(*)::int as observados
           {desde}
-          left join f_atributo_persona(coalesce(%s::timestamptz, now())) va
-                 on va.id_persona = p.id_persona and va.atributo = %s
+          left join va on va.id_persona = p.id_persona and va.atributo = %s
          where {donde}
          group by 1
          order by 1
         """,
-        (SIN_DATO, momento, dimension) + params,
+        (momento, [dimension], SIN_DATO, dimension) + tuple(params),
     )
     return {f["categoria"]: f["observados"] for f in filas}
+
+
+# D106 — `f_atributo_persona` es `security definer` (0014) y Postgres no la
+# expande en línea: un `join` contra ella deja que el planificador la vuelva a
+# recorrer entera **por cada persona** del universo cuando lo estima chico
+# (una muestra de 200 tardaba un segundo; un cruce, diez). Leída una vez en un
+# CTE `materialized`, no hay plan que la repita. No vuelvan a unirla directo.
+_VALORES_UNA_VEZ = """with va as materialized (
+            select id_persona, atributo, valor
+              from f_atributo_persona(coalesce(%s::timestamptz, now()))
+             where atributo = any(%s::text[]))"""
+
+
+def _observadas(conn, universo, dimensiones, total, momento=None):
+    """D106 · R-LEN.4 — `_observada` de varias dimensiones en **una** pasada:
+    `{dimension: {categoria: n}}`. La composición del resultado pedía una
+    sentencia por dimensión y por universo, y cada una volvía a leer
+    `f_atributo_persona` entera. Como una persona tiene a lo sumo un valor
+    vigente por atributo, los «sin dato» de cada dimensión son el total menos
+    los que tienen alguno: lo mismo que contaba `_observada`."""
+    if not dimensiones:
+        return {}
+    desde, donde, params = universo
+    filas = db.todas(
+        conn,
+        f"""
+        {_VALORES_UNA_VEZ}
+        select va.atributo as dimension, va.valor as categoria,
+               count(*)::int as observados
+          {desde}
+          join va on va.id_persona = p.id_persona
+         where {donde}
+         group by 1, 2
+        """,
+        (momento, list(dimensiones)) + tuple(params),
+    )
+    salida = {d: {} for d in dimensiones}
+    for f in filas:
+        salida[f["dimension"]][f["categoria"]] = f["observados"]
+    for d, categorias in salida.items():
+        sin_dato = total - sum(categorias.values())
+        if sin_dato:
+            categorias[SIN_DATO] = sin_dato
+    return salida
 
 
 def _contar(conn, universo):
@@ -389,8 +433,11 @@ def contar_miembros(conn, panel_id, estado="activo", momento=None):
 
 
 def _dimension(conn, universo, dimension, objetivos, total, momento=None,
-               motivo_sin_objetivo=None, quienes="miembro(s)"):
-    observada = _observada(conn, universo, dimension, momento)
+               motivo_sin_objetivo=None, quienes="miembro(s)", observada=None):
+    if observada is None:
+        observada = _observada(conn, universo, dimension, momento)
+    else:
+        observada = dict(observada)
     del_objetivo = objetivos.get(dimension) or {}
     hay_objetivo = bool(del_objetivo)
 
@@ -564,22 +611,28 @@ def _cruce(conn, universo, dimension_a, dimension_b, momento=None):
     _validar_cruce(conn, dimension_a, dimension_b)
     total = _contar(conn, universo)
     desde, donde, params = universo
+    # D106 — la función una vez (`_VALORES_UNA_VEZ`), y una fila por persona
+    # con sus dos valores: una persona tiene a lo sumo uno vigente por atributo.
     filas = db.todas(
         conn,
         f"""
-        select coalesce(va.valor, %s) as a,
-               coalesce(vb.valor, %s) as b,
+        {_VALORES_UNA_VEZ},
+        ab as (
+            select id_persona,
+                   max(valor) filter (where atributo = %s) as a,
+                   max(valor) filter (where atributo = %s) as b
+              from va group by id_persona)
+        select coalesce(ab.a, %s) as a,
+               coalesce(ab.b, %s) as b,
                count(*)::int as observados
           {desde}
-          left join f_atributo_persona(coalesce(%s::timestamptz, now())) va
-                 on va.id_persona = p.id_persona and va.atributo = %s
-          left join f_atributo_persona(coalesce(%s::timestamptz, now())) vb
-                 on vb.id_persona = p.id_persona and vb.atributo = %s
+          left join ab on ab.id_persona = p.id_persona
          where {donde}
          group by 1, 2
          order by 1, 2
         """,
-        (SIN_DATO, SIN_DATO, momento, dimension_a, momento, dimension_b) + params,
+        (momento, [dimension_a, dimension_b], dimension_a, dimension_b,
+         SIN_DATO, SIN_DATO) + tuple(params),
     )
     return {
         "dimensiones": [dimension_a, dimension_b],
@@ -1006,25 +1059,37 @@ def _comparar(segmento, muestra, umbral):
 
 
 def composicion_de_consulta(conn, definicion=None, ids_persona=None, dimensiones=None,
-                            cruce_de=None, umbral=None, cantidad=None, entorno=None):
+                            cruce_de=None, umbral=None, cantidad=None, entorno=None,
+                            ejecucion_id=None, reloj=None):
     """R-CON.3 — la composición del resultado de una consulta.
 
     * Sin criterios semánticos (`definicion` con su `semilla`): el segmento
       completo, la muestra sorteada con esa semilla —la página que se ve, o
       las primeras `cantidad` del sorteo— y la diferencia por categoría.
     * Semántica (`ids_persona`, las del resultado): su composición.
-    """
-    from . import consultas
 
-    pedidas = _dimensiones_pedidas(conn, dimensiones)
-    umbral = umbral_diferencia(umbral, entorno)
+    D106 — con `ejecucion_id`, el segmento es **el que guardó la ejecución**
+    (`segmento_guardado`): no se recalcula. Si venció o no es el de esa
+    definición, se recalcula una vez y la salida lo avisa. Todas las
+    dimensiones se cuentan en una pasada por universo (`_observadas`), y cada
+    etapa queda medida (`[tiempos] composicion`).
+    """
+    from . import consultas, segmento_guardado, tiempos
+
+    reloj = reloj or tiempos.Reloj()
+    with reloj.etapa("resolver_criterios"):
+        pedidas = _dimensiones_pedidas(conn, dimensiones)
+        umbral = umbral_diferencia(umbral, entorno)
     if ids_persona is not None:
         ids = list(dict.fromkeys(str(i) for i in ids_persona or []))
         if len(ids) > MAXIMO_IDS_RESULTADO:
             raise DatosInvalidos(f"Son más de {MAXIMO_IDS_RESULTADO} personas: la "
                                  f"composición del resultado se pide por página.")
         universo = _universo_ids(ids)
-        total = _contar(conn, universo)
+        with reloj.etapa("contar", personas=len(ids)):
+            total = _contar(conn, universo)
+        with reloj.etapa("contar_dimensiones", dimensiones=len(pedidas)):
+            observadas = _observadas(conn, universo, pedidas, total)
         salida = {
             "ambito": {"tipo": CONSULTA, "id": None, "nombre": "Resultado de la consulta",
                        "semantica": True},
@@ -1032,17 +1097,21 @@ def composicion_de_consulta(conn, definicion=None, ids_persona=None, dimensiones
             "miembros": total,
             "dimensiones": [_dimension(conn, universo, d, {}, total,
                                        motivo_sin_objetivo=AVISO_CONSULTA_SEMANTICA,
-                                       quienes="persona(s)") for d in pedidas],
+                                       quienes="persona(s)", observada=observadas[d])
+                            for d in pedidas],
             "avisos": [AVISO_CONSULTA_SEMANTICA],
         }
         if cruce_de:
-            salida["cruce"] = {"ambito": salida["ambito"],
-                               **_cruce(conn, universo, cruce_de[0], cruce_de[1])}
+            with reloj.etapa("cruce"):
+                salida["cruce"] = {"ambito": salida["ambito"],
+                                   **_cruce(conn, universo, cruce_de[0], cruce_de[1])}
+        tiempos.registrar("composicion", reloj, tipo="semantica", personas=total)
         return salida
 
     if not isinstance(definicion, dict):
         raise DatosInvalidos("Falta la definición de la consulta o las personas del resultado.")
-    normalizada = consultas.normalizar_definicion(definicion, conn)
+    with reloj.etapa("normalizar_definicion"):
+        normalizada = consultas.normalizar_definicion(definicion, conn)
     if any(c["tipo"] == "semantico" for c in normalizada["criterios"]):
         raise DatosInvalidos(
             "Una consulta semántica no tiene un segmento que sortear: se pide la "
@@ -1053,28 +1122,41 @@ def composicion_de_consulta(conn, definicion=None, ids_persona=None, dimensiones
                              "la semilla del resultado que se ve.", {"campo": "semilla"})
     criterios = [c for c in normalizada["criterios"] if c["tipo"] == "demografico"]
     finalidad = definicion.get("finalidad")
-    segmento = _universo_segmento(conn, criterios, normalizada["panel_id"], finalidad)
-    total_segmento = _contar(conn, segmento)
+    normalizada["finalidad"] = finalidad
     if cantidad:
         cantidad = max(1, int(cantidad))
         desde = 0
     else:
         cantidad = normalizada["limite"]
         desde = (normalizada["pagina"] - 1) * normalizada["limite"]
-    ids = demografia.ids_del_segmento(
-        conn, criterios, panel_id=normalizada["panel_id"], finalidad=finalidad,
-        limite=cantidad + desde, semilla=semilla)[desde:]
-    muestra = _universo_ids(ids)
-    total_muestra = len(ids)
+
+    with reloj.etapa("segmento") as etapa:
+        estado, aviso, calculados = segmento_guardado.resolver(
+            conn, ejecucion_id, normalizada,
+            lambda: demografia.ids_ordenados(conn, criterios, normalizada["panel_id"],
+                                             finalidad, semilla=semilla))
+        etapa["origen"] = "guardado" if calculados is None and aviso is None else "recalculado"
+    if calculados is None:
+        segmento = segmento_guardado.universo(ejecucion_id)
+        muestra = segmento_guardado.universo(ejecucion_id, desde, cantidad)
+    else:
+        segmento = _universo_ids(calculados)
+        muestra = _universo_ids(calculados[desde:desde + cantidad])
+    with reloj.etapa("contar"):
+        total_segmento = _contar(conn, segmento)
+        total_muestra = _contar(conn, muestra)
+    with reloj.etapa("contar_dimensiones", dimensiones=len(pedidas)):
+        del_segmento = _observadas(conn, segmento, pedidas, total_segmento)
+        de_muestra = _observadas(conn, muestra, pedidas, total_muestra)
     dimensiones_salida = []
     for d in pedidas:
-        del_segmento = _dimension(conn, segmento, d, {}, total_segmento,
-                                  motivo_sin_objetivo=AVISO_CONSULTA_MUESTRA,
-                                  quienes="persona(s) del segmento")
-        de_muestra = _dimension(conn, muestra, d, {}, total_muestra,
-                                motivo_sin_objetivo=AVISO_CONSULTA_MUESTRA,
-                                quienes="persona(s) de la muestra")
-        dimensiones_salida.append(_comparar(del_segmento, de_muestra, umbral))
+        seg = _dimension(conn, segmento, d, {}, total_segmento,
+                         motivo_sin_objetivo=AVISO_CONSULTA_MUESTRA,
+                         quienes="persona(s) del segmento", observada=del_segmento[d])
+        mue = _dimension(conn, muestra, d, {}, total_muestra,
+                         motivo_sin_objetivo=AVISO_CONSULTA_MUESTRA,
+                         quienes="persona(s) de la muestra", observada=de_muestra[d])
+        dimensiones_salida.append(_comparar(seg, mue, umbral))
     salida = {
         "ambito": {"tipo": CONSULTA, "id": None, "nombre": "Resultado de la consulta",
                    "semantica": False, "semilla": semilla},
@@ -1085,11 +1167,15 @@ def composicion_de_consulta(conn, definicion=None, ids_persona=None, dimensiones
         "umbral_pp": umbral,
         "comparacion": dimensiones_salida,
         "se_apartan": sum(d["se_apartan"] for d in dimensiones_salida),
-        "avisos": [AVISO_CONSULTA_MUESTRA],
+        "segmento_origen": etapa["origen"],
+        "avisos": ([aviso] if aviso else []) + [AVISO_CONSULTA_MUESTRA],
     }
     if cruce_de:
-        salida["cruce"] = {"ambito": salida["ambito"],
-                           **_cruce(conn, muestra, cruce_de[0], cruce_de[1])}
-        salida["cruce_segmento"] = {"ambito": salida["ambito"],
-                                    **_cruce(conn, segmento, cruce_de[0], cruce_de[1])}
+        with reloj.etapa("cruce"):
+            salida["cruce"] = {"ambito": salida["ambito"],
+                               **_cruce(conn, muestra, cruce_de[0], cruce_de[1])}
+            salida["cruce_segmento"] = {"ambito": salida["ambito"],
+                                        **_cruce(conn, segmento, cruce_de[0], cruce_de[1])}
+    tiempos.registrar("composicion", reloj, tipo="demografica", personas=total_segmento,
+                      origen=etapa["origen"])
     return salida

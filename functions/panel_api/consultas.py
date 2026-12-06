@@ -81,7 +81,9 @@ from . import (
     demografia,
     db,
     embeddings as mod_embeddings,
+    segmento_guardado,
     semantica,
+    tiempos,
     verificacion as mod_verificacion,
 )
 from .errores import DatosInvalidos, NoEncontrado
@@ -232,23 +234,9 @@ def sortear(ids, semilla):
     return sorted((str(i) for i in ids), key=lambda i: (orden_de_sorteo(i, semilla), i))
 
 
-class _Reloj:
-    """Cronómetro de etapas, para el diagnóstico (P1)."""
-
-    def __init__(self):
-        self.arranque = time.perf_counter()
-        self.etapas = []
-
-    def marca(self, etapa, desde, **datos):
-        self.etapas.append({
-            "etapa": etapa,
-            "ms": round((time.perf_counter() - desde) * 1000, 1),
-            **datos,
-        })
-
-    @property
-    def ms_total(self):
-        return round((time.perf_counter() - self.arranque) * 1000, 1)
+# Cronómetro de etapas, para el diagnóstico (P1). Desde D106 es el de
+# `tiempos`, que además deja la línea `[tiempos]` en el log.
+_Reloj = tiempos.Reloj
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -1305,17 +1293,19 @@ def ejecutar(ctx, definicion_cruda, reranker=None, verificador=None, actor=None)
         # segmento. Ordenarlas en pantalla no cambia quiénes son.
         semilla = definicion["semilla"] or nueva_semilla()
         definicion["seleccion"], definicion["semilla"] = ALEATORIO, semilla
-        desde = time.perf_counter()
+        # D106 — la finalidad exigida cambia el segmento: va en la definición
+        # registrada para que el segmento guardado se reconozca.
+        definicion["finalidad"] = (definicion_cruda or {}).get("finalidad")
         resultado = demografia.consultar(
             ctx.boveda, demograficos,
             panel_id=definicion["panel_id"],
-            finalidad=definicion_cruda.get("finalidad") if definicion_cruda else None,
+            finalidad=definicion["finalidad"],
             limite=definicion["limite"],
             desplazamiento=(definicion["pagina"] - 1) * definicion["limite"],
             semilla=semilla,
+            reloj=reloj,
         )
-        reloj.marca("consulta_demografica", desde, personas=resultado["total"],
-                    seleccion=ALEATORIO)
+        ids_segmento = resultado.pop("ids_segmento")
         resultado["seleccion"] = {"modo": ALEATORIO, "semilla": semilla}
         resultado["paginacion"] = {
             "pagina": definicion["pagina"], "por_pagina": definicion["limite"],
@@ -1352,6 +1342,19 @@ def ejecutar(ctx, definicion_cruda, reranker=None, verificador=None, actor=None)
         }
         registrar_ejecucion(ctx.boveda, ejecucion_id, definicion, resultado,
                             actor=actor)
+        # D106 · R-LEN.3 — el segmento se guarda con la ejecución: la
+        # composición y agregar audiencia lo leen por `ejecucion_id` y no lo
+        # vuelven a calcular. Si no se pudo guardar, ellos recalculan.
+        with reloj.etapa("guardar_segmento", personas=len(ids_segmento)) as datos:
+            datos["guardado"] = segmento_guardado.guardar(
+                ctx.boveda, ejecucion_id, ids_segmento)
+        resultado["segmento_guardado"] = {
+            "guardado": datos["guardado"],
+            "vigencia_minutos": segmento_guardado.vigencia_minutos(),
+        }
+        resultado["diagnostico"].update(ms_total=reloj.ms_total, etapas=reloj.etapas)
+        tiempos.registrar("consulta", reloj, tipo="demografica",
+                          personas=resultado.get("total"))
         return resultado
 
     # ── R2.5: hay parte semántica. Se elige la estrategia de puente ──
@@ -1528,6 +1531,8 @@ def ejecutar(ctx, definicion_cruda, reranker=None, verificador=None, actor=None)
     }
     registrar_ejecucion(ctx.boveda, ejecucion_id, definicion, resultado,
                         actor=actor)
+    tiempos.registrar("consulta", reloj, tipo=resultado["tipo"], seleccion=RANKING,
+                      personas=resultado.get("total"))
     return resultado
 
 
@@ -1792,6 +1797,8 @@ def _ejecutar_aleatoria(ctx, definicion, demograficos, semanticos, personas_en_s
         },
     }
     registrar_ejecucion(ctx.boveda, ejecucion_id, definicion, resultado, actor=actor)
+    tiempos.registrar("consulta", reloj, tipo=resultado["tipo"], seleccion=ALEATORIO,
+                      personas=resultado.get("total"))
     return resultado
 
 
