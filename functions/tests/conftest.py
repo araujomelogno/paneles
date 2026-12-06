@@ -83,6 +83,9 @@ TABLAS_BOVEDA = [
     # un lanzamiento. Cascadean desde el mensaje o la persona, pero se nombran
     # para que el truncate no dependa de eso.
     "envio_prueba", "celular_sin_whatsapp", "envio_exportacion",
+    # D106 — el segmento guardado de una ejecución. Cascadea desde la
+    # ejecución y la persona; se nombra por lo mismo.
+    "consulta_segmento",
 ]
 
 # R3.14 — el catálogo de atributos **no** se trunca: `sexo`, `localidad`,

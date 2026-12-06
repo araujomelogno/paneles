@@ -248,6 +248,10 @@ MIGRACIONES_BOVEDA = (
     ("0042_seguimiento_de_mensajes.sql", (
         "envio.error_codigo", "envio_prueba", "celular_sin_whatsapp", "envio_exportacion",
     )),
+    ("0043_segmento_de_la_ejecucion.sql", (
+        "consulta_ejecucion.segmento_total", "consulta_ejecucion.segmento_vence_en",
+        "consulta_segmento",
+    )),
 )
 
 # Objetos que una migración creó y una posterior **retiró** (los tiró sin

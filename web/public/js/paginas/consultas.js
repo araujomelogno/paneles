@@ -74,6 +74,13 @@ let ultimoResultado = null;
 // resultado no cambió, por ejemplo al ordenar la tabla).
 const composicionDelResultado = { abierta: false, cruce: '', umbral: null, clave: null,
                                   salida: null };
+// D106 · R-LEN.4 — un solo pedido de composición a la vez. Cada cambio
+// (cruce, umbral, otra página, otro sorteo) cancela el anterior y espera
+// `ESPERA_COMPOSICION_MS` sin cambios antes de pedir: cuatro cambios seguidos
+// son un pedido, no cuatro que saturan la base.
+const ESPERA_COMPOSICION_MS = 400;
+let composicionEnCurso = null;   // { turno, controlador, espera, reloj }
+let turnoDeComposicion = 0;
 let nombresResueltos = {};   // id_persona → datos de contacto, si se pidieron
 
 /* R3.14 — las dimensiones ya no son una lista escrita acá: salen del
@@ -1290,30 +1297,84 @@ function pedidoDeComposicion(resultado) {
   const comun = { dimensiones, cruce: composicionDelResultado.cruce || undefined,
                   umbralPp: composicionDelResultado.umbral ?? undefined };
   if (resultado.tipo === 'demografica') {
-    return { ...comun, definicion: definicionDelResultado() };
+    // D106 — el segmento que guardó la ejecución: la composición no lo
+    // vuelve a calcular. La definición viaja igual, por si venció.
+    return { ...comun, definicion: definicionDelResultado(),
+             ejecucionId: resultado.diagnostico?.ejecucion_id };
   }
   return { ...comun, idsPersona: resultado.items.map((item) => item.id_persona) };
 }
 
-async function cargarComposicionDelResultado(resultado) {
+function cancelarComposicionEnCurso() {
+  if (!composicionEnCurso) return;
+  clearTimeout(composicionEnCurso.espera);
+  clearInterval(composicionEnCurso.reloj);
+  composicionEnCurso.controlador.abort();
+  composicionEnCurso = null;
+}
+
+/* R-LEN.6 — la composición siempre termina con algo a la vista: mientras
+   carga, el tiempo que lleva; si falla o se corta (la pantalla deja de
+   esperar a los `api.consultas.tiempoComposicionMs`, antes que Hosting), el
+   motivo y «Reintentar». Nunca en blanco ni girando para siempre. */
+function cargarComposicionDelResultado(resultado, { inmediato = false } = {}) {
   const caja = $('#composicion-resultado');
   if (!caja) return;
-  if (!composicionDelResultado.abierta) { caja.innerHTML = ''; return; }
+  if (!composicionDelResultado.abierta) {
+    cancelarComposicionEnCurso();
+    caja.innerHTML = '';
+    return;
+  }
   const pedido = pedidoDeComposicion(resultado);
   const clave = JSON.stringify(pedido);
   if (composicionDelResultado.clave === clave && composicionDelResultado.salida) {
+    cancelarComposicionEnCurso();
     pintarComposicionDelResultado(caja, resultado, composicionDelResultado.salida);
     return;
   }
-  caja.innerHTML = `<div class="card"><div class="card-body">${cargando('10vh')}</div></div>`;
-  try {
-    const salida = await api.consultas.composicion(pedido);
-    Object.assign(composicionDelResultado, { clave, salida });
-    configurarCruces(catalogoDeAtributos, salida.vistas_de_cruce);
-    pintarComposicionDelResultado(caja, resultado, salida);
-  } catch (error) {
-    caja.innerHTML = `<div class="card"><div class="card-body">${alerta(error.message)}</div></div>`;
-  }
+  cancelarComposicionEnCurso();
+  const turno = ++turnoDeComposicion;
+  const controlador = new AbortController();
+  const desde = Date.now();
+  // Si ya hay una composición a la vista queda, con el indicador arriba: los
+  // controles (cruce, umbral) siguen a mano y el próximo cambio cancela este.
+  const indicador = `<p class="small muted" data-composicion-cargando style="margin:.4rem 0">
+    Calculando la composición… <span data-composicion-transcurrido>0 s</span></p>`;
+  $('[data-composicion-cargando]', caja)?.remove();
+  if ($('[data-composicion-resultado]', caja)) caja.insertAdjacentHTML('afterbegin', indicador);
+  else caja.innerHTML = `<div class="card"><div class="card-body">${cargando('6vh')}${indicador}</div></div>`;
+  const reloj = setInterval(() => {
+    const visible = $('[data-composicion-transcurrido]', caja);
+    if (visible) visible.textContent = `${Math.round((Date.now() - desde) / 1000)} s`;
+  }, 1000);
+  const lanzar = async () => {
+    try {
+      const salida = await api.consultas.composicion({ ...pedido, signal: controlador.signal });
+      if (turno !== turnoDeComposicion) return;
+      Object.assign(composicionDelResultado, { clave, salida });
+      configurarCruces(catalogoDeAtributos, salida.vistas_de_cruce);
+      pintarComposicionDelResultado(caja, resultado, salida);
+    } catch (error) {
+      if (turno !== turnoDeComposicion || error?.name === 'AbortError') return;
+      caja.innerHTML = `<div class="card" data-composicion-error><div class="card-body">
+        ${alerta(error.message || 'No se pudo calcular la composición.')}
+        <div class="toolbar"><button class="btn btn-outline btn-sm"
+          data-composicion-reintentar>Reintentar</button></div></div></div>`;
+      $('[data-composicion-reintentar]', caja).onclick = () => {
+        composicionDelResultado.clave = null;
+        cargarComposicionDelResultado(resultado, { inmediato: true });
+      };
+    } finally {
+      if (turno === turnoDeComposicion) {
+        clearInterval(reloj);
+        composicionEnCurso = null;
+      }
+    }
+  };
+  composicionEnCurso = {
+    turno, controlador, reloj,
+    espera: setTimeout(lanzar, inmediato ? 0 : ESPERA_COMPOSICION_MS),
+  };
 }
 
 const porcentaje = (v) => (v == null ? '—' : `${(v * 100).toFixed(1)} %`);
@@ -1544,7 +1605,7 @@ function engancharAcciones(caja, resultado) {
   $('#ver-composicion', caja).onclick = () => {
     composicionDelResultado.abierta = !composicionDelResultado.abierta;
     $('#ver-composicion', caja).setAttribute('aria-pressed', String(composicionDelResultado.abierta));
-    cargarComposicionDelResultado(resultado);
+    cargarComposicionDelResultado(resultado, { inmediato: true });
   };
   $$('[data-detalle]', caja).forEach((b) => {
     b.onclick = () => abrirDetalle(resultado.items[Number(b.dataset.detalle)]);
@@ -2408,7 +2469,8 @@ async function crearEncuestaDesdeConsulta() {
             const a = encuesta.audiencia;
             toast(`Encuesta «${encuesta.nombre}» creada con ${a.convocados} convocado(s).`
               + (a.en_lista_negra ? ` ${a.en_lista_negra} afuera por la lista negra.` : '')
-              + (a.sin_consentimiento ? ` ${a.sin_consentimiento} sin consentimiento de contacto.` : ''),
+              + (a.sin_consentimiento ? ` ${a.sin_consentimiento} sin consentimiento de contacto.` : '')
+              + (a.aviso ? ` ${a.aviso}` : ''),
               'ok');
             contexto.irA('encuestas', { encuestaId: encuesta.id });
           } catch (error) {
@@ -2470,10 +2532,15 @@ function agregarALaEncuesta() {
               ...audienciaElegida(c) });
             // D100 · R-AUD.3 — por encima del umbral corre en segundo plano:
             // se sigue su estado hasta que termina (todas o ninguna).
+            // D106 — si el segmento guardado de la consulta había vencido, se
+            // recalculó: lo agregado puede no ser exactamente lo que se vio.
+            const avisoDeSegmento = salida.aviso;
             if (salida.diferido) salida = await seguirAgregado(agregandoA.id, salida.trabajo, c);
             if (!salida) return; // se cerró la ventana: el agregado sigue solo
-            $('#agregar-alerta', c).innerHTML = salida.ya_registrado ? alerta(
-              'Esta misma selección ya se había agregado: no se volvió a registrar.', 'info') : '';
+            $('#agregar-alerta', c).innerHTML = (salida.ya_registrado ? alerta(
+              'Esta misma selección ya se había agregado: no se volvió a registrar.', 'info') : '')
+              + (avisoDeSegmento ? `<div data-aviso-segmento>${alerta(avisoDeSegmento, 'info')}</div>`
+                : '');
             $('#agregar-resultado', c).innerHTML = `<div class="resultado" data-agregado>
                 <div class="r"><div class="r-num" data-agregadas>${salida.agregadas}</div>
                   <div class="r-label">Entraron</div></div>

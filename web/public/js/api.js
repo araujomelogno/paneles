@@ -46,22 +46,43 @@ export function mensajeSinCuerpo(status) {
   return `Error ${status}`;
 }
 
-function conTiempo(promesa, ms, mensaje = MENSAJE_TIEMPO) {
+function conTiempo(promesa, ms, mensaje = MENSAJE_TIEMPO, motivo = 'alchemer_tiempo',
+  alVencer = null) {
   if (!ms) return promesa;
   let reloj;
   const vencido = new Promise((_, rechazar) => {
-    reloj = setTimeout(() => rechazar(new ErrorApi(mensaje, 0,
-      { error: 'tiempo', mensaje, detalle: { motivo: 'alchemer_tiempo' } })), ms);
+    reloj = setTimeout(() => {
+      if (alVencer) alVencer();
+      rechazar(new ErrorApi(mensaje, 0, { error: 'tiempo', mensaje, detalle: { motivo } }));
+    }, ms);
   });
   return Promise.race([promesa, vencido]).finally(() => clearTimeout(reloj));
 }
 
-function pedir(metodo, camino, { cuerpo, consulta, tiempo } = {}) {
-  return conTiempo(pedirSinTiempo(metodo, camino, { cuerpo, consulta }), tiempo);
+/* D106 · R-LEN.4 — `signal` cancela el pedido (un `AbortController` de la
+   pantalla: el pedido anterior se abandona cuando sale otro). `tiempo` corta
+   la espera propia antes que Hosting, con `mensajeTiempo` como motivo; al
+   vencer también cancela el `fetch`, para no dejar la conexión abierta. */
+function pedir(metodo, camino, { cuerpo, consulta, tiempo, mensajeTiempo, signal } = {}) {
+  if (!mensajeTiempo) {
+    return conTiempo(pedirSinTiempo(metodo, camino, { cuerpo, consulta, signal }), tiempo);
+  }
+  const propio = new AbortController();
+  if (signal) {
+    if (signal.aborted) propio.abort();
+    else signal.addEventListener('abort', () => propio.abort(), { once: true });
+  }
+  return conTiempo(pedirSinTiempo(metodo, camino, { cuerpo, consulta, signal: propio.signal }),
+    tiempo, mensajeTiempo, 'tiempo_de_la_pantalla', () => propio.abort());
 }
 
-async function pedirSinTiempo(metodo, camino, { cuerpo, consulta } = {}) {
-  if (estado.demo) return demo.responder(metodo, camino, cuerpo, consulta);
+async function pedirSinTiempo(metodo, camino, { cuerpo, consulta, signal } = {}) {
+  if (estado.demo) {
+    const respuesta = await demo.responder(metodo, camino, cuerpo, consulta);
+    // En la demo no hay red que cortar: lo cancelado se descarta igual.
+    if (signal?.aborted) throw new DOMException('Pedido cancelado', 'AbortError');
+    return respuesta;
+  }
 
   const url = new URL(BASE + camino, window.location.origin);
   Object.entries(consulta || {}).forEach(([clave, valor]) => {
@@ -78,6 +99,7 @@ async function pedirSinTiempo(metodo, camino, { cuerpo, consulta } = {}) {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     body: cuerpo ? JSON.stringify(cuerpo) : undefined,
+    signal,
   });
 
   let datos = {};
@@ -364,13 +386,21 @@ export const consultas = {
   cancelarEjecucion: (id) => POST(`/consultas/ejecuciones/${id}/cancelar`, {}),
   /* R-CON.3 — la composición del resultado, resuelta en la bóveda: con la
      `definicion` (demográfica, con su semilla) compara segmento y muestra;
-     con `ids_persona` (semántica) es la composición de esa gente. */
-  composicion: ({ definicion, idsPersona, dimensiones, cruce, umbralPp, cantidad } = {}) =>
+     con `ids_persona` (semántica) es la composición de esa gente.
+     D106 — con `ejecucionId` usa el segmento que guardó la ejecución, sin
+     recalcularlo; `signal` la cancela y a los `tiempoComposicionMs` la
+     pantalla corta su espera, antes que los 60 s de Hosting. */
+  composicion: ({ definicion, idsPersona, ejecucionId, dimensiones, cruce, umbralPp,
+    cantidad, signal } = {}) =>
     POST('/consultas/composicion', {
-      definicion, ids_persona: idsPersona, dimensiones, cruce,
+      definicion, ids_persona: idsPersona, ejecucion_id: ejecucionId, dimensiones, cruce,
       umbral_pp: umbralPp, cantidad,
-    }),
+    }, { signal, tiempo: consultas.tiempoComposicionMs, mensajeTiempo: MENSAJE_TIEMPO_COMPOSICION }),
+  tiempoComposicionMs: 55000,
 };
+
+export const MENSAJE_TIEMPO_COMPOSICION = 'La composición tardó más de lo que la pantalla '
+  + 'espera y se dejó de esperar. Puede ser que la base esté ocupada: reintentá en un momento.';
 
 /* Traducir id_persona → datos de contacto. Es la única llamada de la Fase 2
    que devuelve PII, y el backend registra cada traducción. */
