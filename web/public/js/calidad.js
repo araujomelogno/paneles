@@ -47,10 +47,13 @@ const RAROS = 10;
    archivo: así lo aplicado sigue marcado aunque se vuelva a detectar. */
 export const claveDe = (h) => `${h.tipo}|${(h.variables || []).join(',')}`;
 
-/* `[{valor, filas}]` de una columna, para los archivos que se leen en el
-   navegador (.csv, .xlsx). Es contar, no componer texto: componerlo es del
-   servidor. */
-export function muestraDeFilas(filas, codigo) {
+/* Cuántos valores distintos se ofrecen para mapear por columna, en los
+   archivos que se leen en el navegador. Con más, no es un segmentador. */
+export const MAX_VALORES_POR_COLUMNA = 200;
+
+/* `Map(valor → filas)` de una columna, sin las celdas vacías. El valor es el
+   texto recortado, que es contra lo que el servidor busca en el mapeo. */
+function contarValores(filas, codigo) {
   const conteo = new Map();
   (filas || []).forEach((fila) => {
     const crudo = fila[codigo];
@@ -59,12 +62,36 @@ export function muestraDeFilas(filas, codigo) {
     if (!valor) return;
     conteo.set(valor, (conteo.get(valor) || 0) + 1);
   });
-  let lista = [...conteo.entries()]
+  return conteo;
+}
+
+/* `[{valor, filas}]` de una columna, para los archivos que se leen en el
+   navegador (.csv, .xlsx). Es contar, no componer texto: componerlo es del
+   servidor. */
+export function muestraDeFilas(filas, codigo) {
+  let lista = [...contarValores(filas, codigo).entries()]
     .sort((a, b) => (b[1] - a[1]) || (a[0] < b[0] ? -1 : 1));
   if (lista.length > FRECUENTES + RAROS) {
     lista = [...lista.slice(0, FRECUENTES), ...lista.slice(-RAROS)];
   }
   return lista.map(([valor, n]) => ({ valor, filas: n }));
+}
+
+/* **Todos** los valores distintos de una columna con sus filas, para
+   mapearlos: lo mismo que `sav._valores_distintos` manda para un `.sav`, y en
+   el mismo orden (como números si todos lo son). Por encima del tope vuelve
+   vacío y no truncado: media lista invita a mapear la mitad y creer que está
+   completa. */
+export function valoresDeFilas(filas, codigo) {
+  const conteo = contarValores(filas, codigo);
+  if (conteo.size > MAX_VALORES_POR_COLUMNA) return [];
+  const orden = [...conteo.keys()];
+  if (orden.every((v) => Number.isFinite(Number(v)))) {
+    orden.sort((a, b) => Number(a) - Number(b));
+  } else {
+    orden.sort();
+  }
+  return orden.map((valor) => ({ valor, filas: conteo.get(valor) }));
 }
 
 /* ── Solo lo que va al store semántico ────────────────────────────── */

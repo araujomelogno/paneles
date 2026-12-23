@@ -944,6 +944,18 @@ demográfica tardaba de 7 a 37 s y la composición daba 503, porque
   `[tiempos] <pedido> {…}`): etapas y números, nunca personas. Una etapa
   nueva se mide ahí, no con un `print` suelto.
 
+## Una demográfica se mapea igual venga de un `.sav` o de un Excel
+
+Desde el PEDIDO del mapeo en Excel (D107, solo pantalla):
+
+- **Los valores para mapear no son la muestra.** Con un `.csv` o `.xlsx` los
+  cuenta `calidad.valoresDeFilas` (todos, con sus filas, hasta 200); con un
+  `.sav`, `sav._valores_distintos`. Por encima del tope la lista va vacía, no
+  truncada: media lista invita a mapear la mitad.
+- **Sin tabla de mapeo, la fila dice por qué** (`avisarDeLaFila`). No agreguen
+  un `return` mudo en `refrescarMapeo`. Editar las opciones conserva lo
+  elegido a mano; cambiar el atributo lo reinicia.
+
 ## Reglas de negocio que el código debe respetar
 
 - No se puede convocar ni incluir en muestreo a una persona sin `consentimiento` **vigente** para la finalidad correspondiente.

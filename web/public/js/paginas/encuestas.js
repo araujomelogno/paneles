@@ -1875,8 +1875,9 @@ function abrirIngesta(destino, alTerminar) {
 
   const SIN_MAPEAR = '';
 
-  /* Los valores a mapear de una fila: los del archivo si se analizó, y si no
-     los códigos que alguien haya escrito en «1=Fernet; 2=Whisky». */
+  /* Los valores a mapear de una fila: los del archivo —los de un `.sav` los
+     cuenta el servidor; los de un `.csv` o `.xlsx`, `calidad.valoresDeFilas`—
+     y si no hay, los códigos que alguien haya escrito en «1=Fernet; 2=Whisky». */
   function valoresDeLaFila(fila) {
     let delArchivo = [];
     try { delArchivo = JSON.parse(fila.dataset.valores || '[]'); } catch { /* vacío */ }
@@ -1896,16 +1897,26 @@ function abrirIngesta(destino, alTerminar) {
   const etiquetasDeLaFila = (fila) =>
     parsearOpciones(fila.querySelector('.p-opciones').value) || {};
 
-  function pintarMapeo(fila, atributo, propuesta, categorias) {
-    let caja$ = fila.parentElement.querySelector(
-      `.p-mapeo[data-de="${CSS.escape(fila.dataset.clave || '')}"]`);
-    caja$?.remove();
-    if (!atributo) return;
+  const bloqueDeMapeo = (fila) => preguntas$.querySelector(
+    `.p-mapeo[data-de="${CSS.escape(fila.dataset.clave || '')}"]`);
+
+  /* El atributo categórico que tiene marcado la fila, o `undefined`. */
+  const categoricoDeLaFila = (fila) => catalogoDeAtributos.find(
+    (a) => a.clave === fila.querySelector('.p-rol').value && a.tipo === 'categorico');
+
+  /* Lo que alguien eligió a mano en el bloque, «no mapear» incluido. */
+  const elegidosAMano = (fila) => Object.fromEntries(
+    [...(bloqueDeMapeo(fila)?.querySelectorAll('.m-cat[data-a-mano]') || [])]
+      .map((s) => [s.dataset.valor, s.value]));
+
+  function pintarMapeo(fila, atributo, propuesta, categorias, aMano = {}) {
+    bloqueDeMapeo(fila)?.remove();
 
     const etiquetas = etiquetasDeLaFila(fila);
     const valores = valoresDeLaFila(fila);
     if (!valores.length) return;
 
+    const elegidoAMano = (valor) => Object.hasOwn(aMano, valor);
     const opciones = (elegida) => [
       `<option value="" ${!elegida ? 'selected' : ''}>— no mapear —</option>`,
       ...categorias.map((c) => `<option value="${esc(c.clave)}" ${
@@ -1926,14 +1937,19 @@ function abrirIngesta(destino, alTerminar) {
               etiquetas[valor] ? ` · ${esc(etiquetas[valor])}` : ''}${
               filas ? ` <em>(${filas})</em>` : ''}</span>
             <select class="fselect m-cat" data-valor="${esc(valor)}"
-                    data-filas="${filas == null ? '' : filas}">${
-              opciones(propuesta[valor] || SIN_MAPEAR)}</select>
+                    data-filas="${filas == null ? '' : filas}"${
+              elegidoAMano(valor) ? ' data-a-mano' : ''}>${
+              opciones((elegidoAMano(valor) ? aMano[valor] : propuesta[valor])
+                || SIN_MAPEAR)}</select>
           </label>`).join('')}
       </div>
       <div class="p-mapeo-pendiente"></div>`;
     fila.after(bloque);
     bloque.querySelectorAll('.m-cat').forEach((sel) => {
-      sel.onchange = () => avisarDePendientes(bloque);
+      sel.onchange = () => {
+        sel.dataset.aMano = '';
+        avisarDePendientes(bloque);
+      };
     });
     avisarDePendientes(bloque);
   }
@@ -1950,30 +1966,47 @@ function abrirIngesta(destino, alTerminar) {
     nota.classList.toggle('hay-pendientes', Boolean(pendientes.length));
   }
 
-  /* Pide la sugerencia y repinta. El atributo cambió, así que lo que hubiera
-     elegido antes ya no aplica: las categorías son otras. */
-  async function refrescarMapeo(fila) {
-    const rol = fila.querySelector('.p-rol').value;
-    const atributo = catalogoDeAtributos.find((a) => a.clave === rol);
-    const esCategorico = atributo && atributo.tipo === 'categorico';
-    if (!esCategorico) {
-      fila.parentElement.querySelector(
-        `.p-mapeo[data-de="${CSS.escape(fila.dataset.clave || '')}"]`)?.remove();
-      return;
+  /* Pide la sugerencia y repinta.
+
+     Al cambiar el atributo, lo elegido antes ya no aplica: las categorías
+     son otras. Al editar las opciones (`editando`) el atributo es el mismo:
+     se conserva lo elegido a mano y se espera a que se deje de escribir.
+
+     Cada pedido invalida al anterior: una respuesta que llega tarde no puede
+     pisar el mapeo de otro atributo ni el de unas opciones ya cambiadas. */
+  const turnoDeMapeo = new WeakMap();
+  async function refrescarMapeo(fila, { editando = false } = {}) {
+    const turno = {};
+    turnoDeMapeo.set(fila, turno);
+    const vigente = () => fila.isConnected && turnoDeMapeo.get(fila) === turno;
+
+    const atributo = categoricoDeLaFila(fila);
+    const hayQueMapear = atributo && valoresDeLaFila(fila).length;
+    // El bloque de otro atributo se va ahora y no cuando conteste el
+    // servidor: mientras tanto diría —y mandaría— categorías ajenas.
+    if (!editando || !hayQueMapear) bloqueDeMapeo(fila)?.remove();
+    // Sin valores no hay tabla, y el motivo lo dice `avisarDeLaFila`.
+    if (!hayQueMapear) return;
+    if (editando) {
+      await new Promise((ok) => { setTimeout(ok, 350); });
+      if (!vigente()) return;
     }
-    const valores = valoresDeLaFila(fila);
-    if (!valores.length) return;
+    const rol = atributo.clave;
+    let mapeo = {};
+    let categorias;
     try {
       const r = await api.atributos.sugerirMapeo(
-        rol, valores.map((v) => v.valor), etiquetasDeLaFila(fila));
-      pintarMapeo(fila, atributo.etiqueta || rol, r.mapeo || {},
-                  r.categorias || []);
+        rol, valoresDeLaFila(fila).map((v) => v.valor), etiquetasDeLaFila(fila));
+      mapeo = r.mapeo || {};
+      categorias = r.categorias || [];
     } catch {
       // Sin sugerencia se mapea a mano: es peor no poder mapear que mapear
       // sin ayuda.
-      pintarMapeo(fila, atributo.etiqueta || rol, {},
-                  catalogo.categoriasDe(catalogoDeAtributos, rol));
+      categorias = catalogo.categoriasDe(catalogoDeAtributos, rol);
     }
+    if (!vigente()) return;
+    pintarMapeo(fila, atributo.etiqueta || rol, mapeo, categorias,
+                editando ? elegidosAMano(fila) : {});
   }
 
   /* R3.9.e — el campo de códigos según el tipo, y los avisos que van con él.
@@ -2034,6 +2067,12 @@ function abrirIngesta(destino, alTerminar) {
       } else if (tipo === 'cerrada' && !hayCodigos) {
         aviso = 'Sin etiquetas, sus valores se embeben crudos (el código, no la respuesta).';
       }
+    } else if (categoricoDeLaFila(fila) && !valoresDeLaFila(fila).length) {
+      // Nunca en silencio: sin tabla de mapeo hay que decir por qué. Si la
+      // muestra trae valores y la lista está vacía, es que se pasó del tope.
+      aviso = `No hay valores para mapear${muestraDe(fila).length
+        ? ' (la columna tiene demasiados valores distintos)' : ''}: `
+        + 'cargá las opciones, por ejemplo «1=Femenino; 2=Masculino».';
     }
     let nota = fila.querySelector('.p-aviso');
     if (!aviso) { nota?.remove(); return; }
@@ -2073,6 +2112,7 @@ function abrirIngesta(destino, alTerminar) {
     };
     fila.querySelector('.p-opciones').oninput = () => {
       ajustarFila(fila);
+      refrescarMapeo(fila, { editando: true });
       pedirPrevia(fila);
     };
     // R8.8 — la vista previa se actualiza en el momento en que se corrige.
@@ -2082,8 +2122,7 @@ function abrirIngesta(destino, alTerminar) {
   };
 
   function quitarFila(fila) {
-    fila.parentElement.querySelector(
-      `.p-mapeo[data-de="${CSS.escape(fila.dataset.clave)}"]`)?.remove();
+    bloqueDeMapeo(fila)?.remove();
     bloquePrevia(fila)?.remove();
     fila.remove();
   }
@@ -2413,14 +2452,20 @@ function abrirIngesta(destino, alTerminar) {
       pintarColumnaRespuesta(datosArchivo.encabezados);
 
       // Precarga las preguntas con las columnas que no son la de identidad.
-      // Fase 8 — con una muestra de sus valores para la vista previa: el
-      // archivo se leyó acá, así que se cuenta acá (contar no es componer
-      // texto, que sí es del servidor).
+      // Fase 8 — con una muestra de sus valores para la vista previa, y
+      // todos los distintos para poder mapearlos si se marca como
+      // demográfica: el archivo se leyó acá, así que se cuenta acá (contar no
+      // es componer texto, que sí es del servidor). Una columna con valores
+      // pero por encima del tope se trata como abierta.
       preguntas$.innerHTML = '';
       datosArchivo.encabezados
         .filter((h) => h !== (probable || ''))
-        .forEach((h) => agregarFila(h, '', undefined, null, '', null,
-          { muestra: calidad.muestraDeFilas(datosArchivo.filas, h) }));
+        .forEach((h) => {
+          const muestra = calidad.muestraDeFilas(datosArchivo.filas, h);
+          const valores = calidad.valoresDeFilas(datosArchivo.filas, h);
+          agregarFila(h, '', muestra.length && !valores.length ? 'abierta' : undefined,
+            null, '', valores, { muestra });
+        });
       if (!preguntas$.children.length) agregarFila();
 
       // El diagnóstico de calidad de un .csv lo hace el servidor con las
@@ -2600,8 +2645,7 @@ function abrirIngesta(destino, alTerminar) {
      objeto **es** un valor sin mapear, y mandarlo en `null` diría lo mismo
      con más ruido. */
   function mapeoDeLaFila(fila) {
-    const bloque = preguntas$.querySelector(
-      `.p-mapeo[data-de="${CSS.escape(fila.dataset.clave || '')}"]`);
+    const bloque = bloqueDeMapeo(fila);
     if (!bloque) return null;
     const mapeo = {};
     bloque.querySelectorAll('.m-cat').forEach((sel) => {
@@ -2632,8 +2676,7 @@ function abrirIngesta(destino, alTerminar) {
   function valoresSinMapear() {
     const pendientes = [];
     $$('.pregunta-fila', preguntas$).forEach((fila) => {
-      const bloque = preguntas$.querySelector(
-        `.p-mapeo[data-de="${CSS.escape(fila.dataset.clave || '')}"]`);
+      const bloque = bloqueDeMapeo(fila);
       if (!bloque) return;
       const sinMapear = [...bloque.querySelectorAll('.m-cat')]
         .filter((s) => !s.value)

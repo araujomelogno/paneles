@@ -6377,3 +6377,33 @@ los 50–70 s en la composición.
 `scripts/medir_consultas_lentas.py`. Pruebas:
 `functions/tests/test_pedido_consultas_lentas.py`,
 `functions/tests/test_pantallas_consultas_lentas.py`.
+
+## D107 · Un Excel también trae los valores para mapear una demográfica
+
+`PEDIDO_mapeo_demografico_en_excel`. Solo pantalla: sin migración ni backend.
+
+**La causa.** La tabla «Qué significa cada valor» sale de los valores de la
+fila. Con un `.sav` los manda el análisis del servidor; con un `.xlsx` o `.csv`
+la fila se creaba con `valores = null` y `refrescarMapeo` terminaba sin pintar
+nada ni decirlo. Escribir las opciones a mano tampoco la volvía a pedir.
+
+- **Los valores se cuentan en el navegador** (`calidad.valoresDeFilas`), que ya
+  tiene el archivo leído: `{valor, filas}`, con el texto recortado —contra ese
+  texto busca el servidor en el mapeo— y en el orden de
+  `sav._valores_distintos`. La muestra de la vista previa no servía: son los 30
+  más frecuentes y los 10 menos, y ofrecerla como lista completa haría mapear
+  la mitad sin saberlo.
+- **Tope de 200 valores distintos por columna**
+  (`calidad.MAX_VALORES_POR_COLUMNA`, el del pedido). Por encima, la lista va
+  **vacía y no truncada**, y la columna se propone como abierta. El `.sav`
+  sigue con el suyo (`sav.MAX_VALORES_POR_VARIABLE`, 60).
+- **Editar las opciones actualiza la tabla**, cuando se deja de escribir, y
+  **conserva lo elegido a mano**: el atributo es el mismo. Cambiar el atributo
+  sí reinicia el mapeo, y el bloque anterior se va en el acto. Una respuesta
+  que llega tarde no pisa a la vigente.
+- **Una categórica sin valores lo dice en la fila**, también con un `.sav` que
+  se pasó de su tope, que hasta ahora quedaba igual de callado.
+
+**Dónde vive.** `web/public/js/calidad.js`,
+`web/public/js/paginas/encuestas.js`. Pruebas:
+`functions/tests/test_pantallas_mapeo_demografico_en_excel.py`.
