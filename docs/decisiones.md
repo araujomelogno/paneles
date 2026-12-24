@@ -6444,3 +6444,53 @@ otra: una lenta bloquearía el menú.
 **Dónde vive.** `web/public/js/app.js`, `web/public/js/ui.js`,
 `web/public/js/paginas/`. Pruebas:
 `functions/tests/test_pantallas_cambio_rapido_de_pagina.py`.
+
+## D109 · Una pregunta sin texto frena la ingesta, con su nombre
+
+`PEDIDO_preguntas_sin_texto_en_excel`. Solo pantalla: sin migración ni backend.
+
+**La causa.** Un `.xlsx` o `.csv` no trae los textos de las preguntas, así que
+las filas nacían con el texto vacío, y al ingestar la pantalla se quedaba con
+las que tenían código y texto y tiraba el resto sin decirlo. Solo avisaba si no
+quedaba ninguna, y sin nombrar cuáles faltaban. De paso se perdían las
+demográficas: sin texto tampoco viajaban, y sus opciones («1=Femenino») no
+llegaban a traducir nada.
+
+- **Ninguna fila se descarta en silencio.** O viaja, o no es una pregunta, o
+  frena con su nombre (`loQueFalta`): sin texto, sin código o con un código
+  repetido. Se marca recién al apretar «Ingestar»: un Excel nace con todo
+  vacío, y una lista entera en rojo antes de empezar no señala nada.
+- **Lo que no es pregunta no pide texto** (`esPregunta`): una demográfica, una
+  «no guardar», y la columna que identifica a la fila o su ID de respuesta. Las
+  dos últimas tampoco viajan en la lista. Con un `.sav`, elegir la columna
+  identificadora después de cargar el archivo la dejaba viajar como una
+  pregunta más, y su valor se embebía.
+- **Un encabezado de más de 3 palabras se propone como texto**
+  (`calidad.proponerPreguntas`), con un código corto y editable (`P1`, `P2`…).
+- **El código es la columna con la que el servidor busca la respuesta**, así
+  que las filas viajan con la columna renombrada
+  (`calidad.renombrarColumnas`). Solo las de las preguntas: lo demás conserva
+  su encabezado.
+- **Un código no se numera a ciegas.** Las cargas de una encuesta escriben el
+  mismo cuestionario y la última gana por código (D94): si `P1` fuera siempre
+  «la primera columna», un archivo en otro orden escribiría sus respuestas en
+  la pregunta de al lado. Por eso se leen las preguntas ya guardadas
+  (`GET /cargas/<id>/preguntas`): la que ya está recupera su código y una nueva
+  no toma uno usado. Si no se pueden leer, el código queda con el encabezado
+  entero, que no choca con ninguno, y se avisa.
+- **Un encabezado que pide un dato personal lo dice en su fila.** Con el texto
+  ya propuesto, confirmar sin mirar lo embebería. Es un indicio y no bloquea
+  (D63).
+- **Hay una fila por columna, también la que identifica.** Se propone por cómo
+  empieza su nombre —«Identifique la marca…» empieza igual que `id`— y no tenía
+  fila: al elegir otra, se perdía callada.
+- Dos columnas con el mismo encabezado son dos (`… (2)`): antes la segunda
+  pisaba a la primera. Y volver a elegir el mismo archivo lo vuelve a leer.
+
+**Lo que se descartó.** Usar el encabezado largo también como código: no hacía
+falta renombrar nada, pero el código es lo que se lee en la revisión, en el
+reproceso y en las temáticas.
+
+**Dónde vive.** `web/public/js/calidad.js`,
+`web/public/js/paginas/encuestas.js`, `web/public/css/estilo.css`. Pruebas:
+`functions/tests/test_pantallas_preguntas_sin_texto_en_excel.py`.

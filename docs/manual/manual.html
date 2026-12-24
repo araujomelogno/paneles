@@ -1289,7 +1289,7 @@
   están en la encuesta. El archivo esperado es el export habitual
   de la plataforma de campo, en <strong>formato ancho</strong>: una fila por
   persona, una columna por pregunta, y el encabezado de cada columna con el
-  código de esa pregunta.</p>
+  código de esa pregunta o su texto.</p>
 
   <ol class="pasos">
     <li>Arrastrar o seleccionar el archivo <code>.xlsx</code> o
@@ -1298,9 +1298,14 @@
     y, al lado, <strong>qué tipo de identificador contiene</strong>. Ver más
     abajo: es la decisión que determina si las respuestas se van a poder
     vincular con las personas.</li>
-    <li>Completar el <strong>texto de cada pregunta</strong>. Los códigos vienen
-    del archivo, pero el texto se escribe aquí y es determinante: es lo que
-    después permite encontrar esa respuesta buscando por significado.</li>
+    <li>Completar el <strong>texto de cada pregunta</strong>, que es
+    determinante: es lo que después permite encontrar esa respuesta buscando por
+    significado. Si el encabezado es un código (<code>P3</code>), el texto se
+    escribe aquí. Si es la pregunta entera —más de tres palabras—, el sistema la
+    propone como texto y le pone un código corto; los dos se pueden corregir.
+    Con una pregunta sin texto la ingesta no sigue: el aviso dice cuáles son. A
+    las que no interesan se las marca <i>no guardar</i> o se las quita con
+    la ×.</li>
     <li>En las preguntas cerradas, cargar las opciones con el formato
     <code>1=Televisión; 2=Redes sociales</code>, de modo que el sistema conserve
     la etiqueta y no el número.</li>

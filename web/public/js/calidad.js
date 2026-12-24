@@ -94,6 +94,70 @@ export function valoresDeFilas(filas, codigo) {
   return orden.map((valor) => ({ valor, filas: conteo.get(valor) }));
 }
 
+/* ── Código y texto a partir del encabezado (.csv, .xlsx) ─────────── */
+
+/* Hasta acá, el encabezado es un código («P3», «Response ID»); con más
+   palabras, es el texto de la pregunta. */
+const MAX_PALABRAS_DE_UN_CODIGO = 3;
+
+const enUnaLinea = (texto) => String(texto ?? '').replace(/\s+/g, ' ').trim();
+const comparable = (texto) => enUnaLinea(texto).toLowerCase();
+
+/* `[{columna, codigo, texto}]`, una por columna del archivo. Un encabezado
+   largo se propone como texto y el código se arma corto (`P1`, `P2`…); uno
+   corto es el código, y el texto queda vacío para pedirlo.
+
+   `guardadas` son las preguntas que la encuesta ya tiene
+   (`{codigo, texto, texto_original}`). Las cargas de una encuesta escriben el
+   mismo cuestionario y la última gana **por código**: si `P1` fuera siempre
+   «la primera columna», un segundo archivo con las columnas en otro orden
+   escribiría sus respuestas en la pregunta equivocada. Por eso una pregunta
+   que ya está recupera su código, y una nueva nunca toma uno usado. */
+export function proponerPreguntas(columnas, guardadas = []) {
+  const delArchivo = new Set(columnas.map(comparable));
+  const porCodigo = new Map(guardadas.map((p) => [comparable(p.codigo), p.codigo]));
+  const porTexto = new Map();
+  // El original, al final: es el encabezado con el que llegó, y gana sobre
+  // un texto que el analista haya editado.
+  ['texto', 'texto_original'].forEach((campo) => guardadas.forEach((p) => {
+    if (p[campo]) porTexto.set(comparable(p[campo]), p.codigo);
+  }));
+
+  const asignados = new Set();
+  let n = 0;
+  const siguiente = () => {
+    do { n += 1; } while (delArchivo.has(`p${n}`) || porCodigo.has(`p${n}`));
+    return `P${n}`;
+  };
+  const yaGuardado = (columna) => {
+    // Las cargas anteriores a esta propuesta usaron el encabezado entero.
+    const mismo = porCodigo.get(comparable(columna));
+    const previo = mismo ?? porTexto.get(comparable(columna));
+    const libre = previo && !asignados.has(previo)
+      && (mismo || !delArchivo.has(comparable(previo)));
+    return libre ? previo : null;
+  };
+  return columnas.map((columna) => {
+    const texto = enUnaLinea(columna);
+    if (texto.split(' ').length <= MAX_PALABRAS_DE_UN_CODIGO) {
+      // Un salto de línea adentro de la celda no entra en el campo del código.
+      return { columna, codigo: columna.replace(/\s*[\r\n]+\s*/g, ' '), texto: '' };
+    }
+    const codigo = yaGuardado(columna) || siguiente();
+    asignados.add(codigo);
+    return { columna, codigo, texto };
+  });
+}
+
+/* Las filas con las columnas renombradas según `nombres` (`Map(columna →
+   nombre)`). El servidor busca cada respuesta por el código de su pregunta,
+   así que la columna tiene que llamarse igual. */
+export function renombrarColumnas(filas, nombres) {
+  if (![...nombres].some(([columna, nombre]) => columna !== nombre)) return filas;
+  return filas.map((fila) => Object.fromEntries(Object.entries(fila)
+    .map(([columna, valor]) => [nombres.get(columna) ?? columna, valor])));
+}
+
 /* ── Solo lo que va al store semántico ────────────────────────────── */
 
 /* El diagnóstico sin lo que habla de variables marcadas como demográficas.
