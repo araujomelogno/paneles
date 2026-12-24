@@ -11,14 +11,19 @@
 
 import * as api from '../api.js';
 import {
-  $, $$, esc, encabezado, vacio, cargando, fechaHora,
+  buscadorDePagina, esc, encabezado, vacio, cargando, fechaHora,
 } from '../ui.js';
 import { abrirSacar, abrirHistorial, puedeGestionar } from '../lista_negra.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 const filtro = { q: '', removidas: false, desde: 0, limite: 25 };
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   main.innerHTML = encabezado('Lista negra', '',
     'Quienes no se convocan, ni desde acá ni desde COLOQUIO. Siguen apareciendo, '

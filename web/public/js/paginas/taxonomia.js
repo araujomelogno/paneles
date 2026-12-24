@@ -17,8 +17,12 @@
 
 import * as api from '../api.js';
 import {
-  $, $$, esc, encabezado, cargando, toast, alerta, vacio, confirmar, fechaHora,
+  buscadorDePagina, esc, encabezado, cargando, toast, alerta, vacio, confirmar, fechaHora,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 const puedeGestionar = () => ['admin', 'operaciones', 'analista'].includes(contexto.actor?.rol);
@@ -26,6 +30,7 @@ const puedeDesmarcar = () => contexto.actor?.rol === 'admin';
 const marca = (x) => (x.es_especial ? ' <span class="chip-marca especial">especial</span>' : '');
 
 export async function renderTaxonomia(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   main.innerHTML = encabezado('Taxonomía', 'de temáticas',
     'Áreas que agrupan las temáticas. La propone Claude; se guarda solo lo que se aprueba.') + `

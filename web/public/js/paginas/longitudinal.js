@@ -20,9 +20,13 @@
 
 import * as api from '../api.js';
 import {
-  $, $$, esc, encabezado, vacio, cargando, alerta, toast, modal,
+  buscadorDePagina, esc, encabezado, vacio, cargando, alerta, toast, modal,
   cerrarModal, leerFormulario, fechaCorta, confirmar,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let solapa = 'series';
 let serieActual = null;
@@ -34,6 +38,7 @@ const SOLAPAS = [
 ];
 
 export async function render(main) {
+  pantalla.usar(main);
   main.innerHTML = encabezado('Análisis', 'longitudinal',
     'Lo único que un panel tiene y una muestra fresca no: la misma gente, '
     + 'medida en el tiempo.') + `

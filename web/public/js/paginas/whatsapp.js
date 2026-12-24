@@ -16,13 +16,18 @@
 
 import * as api from '../api.js';
 import {
-  $, $$, esc, encabezado, vacio, cargando, alerta, toast, fechaHora, hace,
+  buscadorDePagina, esc, encabezado, vacio, cargando, alerta, toast, fechaHora, hace,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 const filtro = { clave: '', desde: '', hasta: '', solapa: 'flow' };
 let grupos = [];
 
 export async function render(main) {
+  pantalla.usar(main);
   main.innerHTML = encabezado('Bandeja de', 'WhatsApp',
     'Las respuestas de los Flows y los comentarios que llegan por WhatsApp, de las '
     + 'encuestas de paneles y de las de afuera.') + `

@@ -15,15 +15,20 @@ import { editorDeClientes, chipsDeClientes } from '../clientes.js';
 import * as canales from '../canales.js';
 import * as estudio from '../estudio.js';
 import {
-  $, $$, esc, encabezado, token, vacio, cargando, toast, modal, cerrarModal,
+  buscadorDePagina, esc, encabezado, token, vacio, cargando, toast, modal, cerrarModal,
   leerFormulario, activarTokens, fechaCorta, fechaHora, estado, alerta, confirmar,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 
 const ESTADO_ETIQUETA = { borrador: 'Borrador', en_campo: 'En campo', cerrada: 'Cerrada' };
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   if (ctx.contexto?.encuestaId) return renderDetalle(main, ctx.contexto.encuestaId);
 
@@ -206,6 +211,9 @@ const puedeEditarEstudio = () => ['admin', 'operaciones', 'analista'].includes(c
 const puedeBorrarEncuesta = () => ['admin', 'dpo'].includes(contexto.actor?.rol);
 
 async function renderDetalle(main, encuestaId) {
+  // D108 — `contexto` es del módulo: con otra ficha abierta ya es el de ella,
+  // y volver a esta la sacaría de la pantalla. Este es el de esta ficha.
+  const { irA } = contexto;
   main.innerHTML = cargando();
   const encuesta = await api.encuestas.ver(encuestaId);
   const independiente = encuesta.tipo === 'independiente';
@@ -354,7 +362,7 @@ async function renderDetalle(main, encuestaId) {
   $('#volver').onclick = () => contexto.irA('encuestas');
   // R-CF.1 — el estado en cualquier dirección; cada cambio queda registrado.
   $('#estado-encuesta')?.addEventListener('change', (e) => cambiarEstadoDeEncuesta(
-    encuestaId, e.target.value, () => contexto.irA('encuestas', { encuestaId })));
+    encuestaId, e.target.value, () => irA('encuestas', { encuestaId })));
   $('#historial-estado').onclick = () => abrirHistorialDeEstado(encuestaId);
   $('#borrar-encuesta')?.addEventListener('click', () => abrirBorradoDeEncuesta(encuesta));
   $('#editar-estudio')?.addEventListener('click', () => abrirDatosDeEncuesta(encuesta));
@@ -370,7 +378,7 @@ async function renderDetalle(main, encuestaId) {
     try {
       const salida = await api.encuestas.vincularAlchemer(encuestaId);
       toast(salida.aviso || 'Cuestionario actualizado desde Alchemer.', salida.aviso ? 'err' : 'ok');
-      contexto.irA('encuestas', { encuestaId });
+      irA('encuestas', { encuestaId });
     } catch (error) {
       toast(error.message, 'err');
       e.currentTarget.disabled = false;
@@ -382,19 +390,22 @@ async function renderDetalle(main, encuestaId) {
       api.tematicas.listar().catch(() => ({ items: [] })),
       api.tematicas.taxonomia().catch(() => ({ areas: [] })),
     ]);
-    let editor = editorDeTematicas($('#tematicas'), {
+    // D108 — si mientras tanto se abrió otra encuesta, lo que sigue
+    // engancharía los botones de esta en la ficha de la otra.
+    if (!main.isConnected) return;
+    let editor = editorDeTematicas($('#tematicas', main), {
       vocabulario, areas, iniciales: encuesta.tematicas || [], puedeDesmarcar: false,
     });
     $('#guardar-tematicas').onclick = async (e) => {
       e.currentTarget.disabled = true;
       try {
         const { tematicas } = await api.encuestas.guardarTematicas(encuestaId, editor.valor());
-        editor = editorDeTematicas($('#tematicas'), {
+        editor = editorDeTematicas($('#tematicas', main), {
           vocabulario, areas, iniciales: tematicas, puedeDesmarcar: false });
-        $('#tematicas-alerta').innerHTML = '';
+        $('#tematicas-alerta', main).innerHTML = '';
         toast('Temáticas guardadas.', 'ok');
       } catch (error) {
-        $('#tematicas-alerta').innerHTML = alerta(error.message);
+        $('#tematicas-alerta', main).innerHTML = alerta(error.message);
       } finally {
         e.currentTarget.disabled = false;
       }
@@ -408,14 +419,14 @@ async function renderDetalle(main, encuestaId) {
       boton.textContent = 'Proponiendo…';
       try {
         const salida = await api.encuestas.tematicasDesdeAlchemer(encuestaId);
-        editor = editorDeTematicas($('#tematicas'), {
+        editor = editorDeTematicas($('#tematicas', main), {
           vocabulario, areas, iniciales: editor.valor(), puedeDesmarcar: false,
           propuesta: salida.propuesta, aviso: salida.aviso });
-        $('#tematicas-alerta').innerHTML = salida.propuesta.length ? alerta(
+        $('#tematicas-alerta', main).innerHTML = salida.propuesta.length ? alerta(
           'Claude propuso temáticas a partir del cuestionario de Alchemer. Revisalas y '
           + 'apretá «Guardar temáticas»: nada se guardó todavía.', 'info') : '';
       } catch (error) {
-        $('#tematicas-alerta').innerHTML = alerta(error.message);
+        $('#tematicas-alerta', main).innerHTML = alerta(error.message);
       } finally {
         boton.disabled = false;
         boton.textContent = 'Proponer desde Alchemer';
@@ -425,7 +436,7 @@ async function renderDetalle(main, encuestaId) {
 
   $('#convocar')?.addEventListener('click', () => convocar(encuestaId));
   $('#agregar-panelistas')?.addEventListener('click', () => abrirAgregarPanelistas(
-    encuesta, () => contexto.irA('encuestas', { encuestaId })));
+    encuesta, () => irA('encuestas', { encuestaId })));
   // R-AU.2 — la consulta se arma en la sección Consultas, con el criterio que
   // deja afuera a quien ya está en la audiencia puesto de antemano.
   $('#agregar-desde-consulta')?.addEventListener('click', () => contexto.irA('consultas', {
@@ -455,9 +466,10 @@ async function renderDetalle(main, encuestaId) {
   // El trabajo se busca por su destino (la carga), no por algo que esta
   // pantalla hubiera guardado.
   for (const carga of encuesta.cargas || []) {
+    if (!main.isConnected) return;
     // eslint-disable-next-line no-await-in-loop
     if (await retomarCargaEnCurso('carga', carga.id,
-      { alTerminar: () => contexto.irA('encuestas', { encuestaId }) })) break;
+      { main, alTerminar: () => irA('encuestas', { encuestaId }) })) break;
   }
 }
 
@@ -602,6 +614,7 @@ async function ofrecerRespuestasDeWhatsapp(encuesta) {
 }
 
 function abrirObtenerWhatsapp(encuesta, resumen) {
+  const { irA } = contexto; // el de esta ficha: la ingesta termina mucho después
   const caja = modal({
     titulo: `Respuestas de WhatsApp — ${encuesta.nombre}`,
     ancho: '560px',
@@ -638,7 +651,7 @@ function abrirObtenerWhatsapp(encuesta, resumen) {
             });
             cerrarModal();
             abrirCargaDePanelistas(carga,
-              () => contexto.irA('encuestas', { encuestaId: encuesta.id }), null,
+              () => irA('encuestas', { encuestaId: encuesta.id }), null,
               { archivo, aviso: (datos.avisos || []).join(' ') || null });
           } catch (error) {
             $('#wa-alerta', caja).innerHTML = alerta(error.message);
@@ -651,6 +664,7 @@ function abrirObtenerWhatsapp(encuesta, resumen) {
 }
 
 function abrirNuevaCarga(encuesta) {
+  const { irA } = contexto; // el de esta ficha: la ingesta termina mucho después
   const caja = modal({
     titulo: `Ingestar respuestas — ${encuesta.nombre}`,
     ancho: '560px',
@@ -675,7 +689,7 @@ function abrirNuevaCarga(encuesta) {
             });
             cerrarModal();
             abrirCargaDePanelistas(carga,
-              () => contexto.irA('encuestas', { encuestaId: encuesta.id }));
+              () => irA('encuestas', { encuestaId: encuesta.id }));
           } catch (error) {
             $('#carga-alerta', caja).innerHTML = alerta(error.message);
           }
@@ -807,6 +821,9 @@ export async function retomarCargaEnCurso(destinoTipo, destinoId, opciones = {})
     });
     const ultima = (items || [])[0];
     if (!ultima || ultima.terminal) return null;
+    // D108 — el avance se pinta en la página que lo pidió: si ya se cambió de
+    // página no hay dónde, y se retoma al volver.
+    if (opciones.main && !opciones.main.isConnected) return null;
     await reanudarIngesta(ultima.trabajo_id,
                           { esCarga: destinoTipo === 'carga', ...opciones });
     return ultima;
@@ -1875,8 +1892,9 @@ function abrirIngesta(destino, alTerminar) {
 
   const SIN_MAPEAR = '';
 
-  /* Los valores a mapear de una fila: los del archivo si se analizó, y si no
-     los códigos que alguien haya escrito en «1=Fernet; 2=Whisky». */
+  /* Los valores a mapear de una fila: los del archivo —los de un `.sav` los
+     cuenta el servidor; los de un `.csv` o `.xlsx`, `calidad.valoresDeFilas`—
+     y si no hay, los códigos que alguien haya escrito en «1=Fernet; 2=Whisky». */
   function valoresDeLaFila(fila) {
     let delArchivo = [];
     try { delArchivo = JSON.parse(fila.dataset.valores || '[]'); } catch { /* vacío */ }
@@ -1896,16 +1914,26 @@ function abrirIngesta(destino, alTerminar) {
   const etiquetasDeLaFila = (fila) =>
     parsearOpciones(fila.querySelector('.p-opciones').value) || {};
 
-  function pintarMapeo(fila, atributo, propuesta, categorias) {
-    let caja$ = fila.parentElement.querySelector(
-      `.p-mapeo[data-de="${CSS.escape(fila.dataset.clave || '')}"]`);
-    caja$?.remove();
-    if (!atributo) return;
+  const bloqueDeMapeo = (fila) => preguntas$.querySelector(
+    `.p-mapeo[data-de="${CSS.escape(fila.dataset.clave || '')}"]`);
+
+  /* El atributo categórico que tiene marcado la fila, o `undefined`. */
+  const categoricoDeLaFila = (fila) => catalogoDeAtributos.find(
+    (a) => a.clave === fila.querySelector('.p-rol').value && a.tipo === 'categorico');
+
+  /* Lo que alguien eligió a mano en el bloque, «no mapear» incluido. */
+  const elegidosAMano = (fila) => Object.fromEntries(
+    [...(bloqueDeMapeo(fila)?.querySelectorAll('.m-cat[data-a-mano]') || [])]
+      .map((s) => [s.dataset.valor, s.value]));
+
+  function pintarMapeo(fila, atributo, propuesta, categorias, aMano = {}) {
+    bloqueDeMapeo(fila)?.remove();
 
     const etiquetas = etiquetasDeLaFila(fila);
     const valores = valoresDeLaFila(fila);
     if (!valores.length) return;
 
+    const elegidoAMano = (valor) => Object.hasOwn(aMano, valor);
     const opciones = (elegida) => [
       `<option value="" ${!elegida ? 'selected' : ''}>— no mapear —</option>`,
       ...categorias.map((c) => `<option value="${esc(c.clave)}" ${
@@ -1926,14 +1954,19 @@ function abrirIngesta(destino, alTerminar) {
               etiquetas[valor] ? ` · ${esc(etiquetas[valor])}` : ''}${
               filas ? ` <em>(${filas})</em>` : ''}</span>
             <select class="fselect m-cat" data-valor="${esc(valor)}"
-                    data-filas="${filas == null ? '' : filas}">${
-              opciones(propuesta[valor] || SIN_MAPEAR)}</select>
+                    data-filas="${filas == null ? '' : filas}"${
+              elegidoAMano(valor) ? ' data-a-mano' : ''}>${
+              opciones((elegidoAMano(valor) ? aMano[valor] : propuesta[valor])
+                || SIN_MAPEAR)}</select>
           </label>`).join('')}
       </div>
       <div class="p-mapeo-pendiente"></div>`;
     fila.after(bloque);
     bloque.querySelectorAll('.m-cat').forEach((sel) => {
-      sel.onchange = () => avisarDePendientes(bloque);
+      sel.onchange = () => {
+        sel.dataset.aMano = '';
+        avisarDePendientes(bloque);
+      };
     });
     avisarDePendientes(bloque);
   }
@@ -1950,30 +1983,47 @@ function abrirIngesta(destino, alTerminar) {
     nota.classList.toggle('hay-pendientes', Boolean(pendientes.length));
   }
 
-  /* Pide la sugerencia y repinta. El atributo cambió, así que lo que hubiera
-     elegido antes ya no aplica: las categorías son otras. */
-  async function refrescarMapeo(fila) {
-    const rol = fila.querySelector('.p-rol').value;
-    const atributo = catalogoDeAtributos.find((a) => a.clave === rol);
-    const esCategorico = atributo && atributo.tipo === 'categorico';
-    if (!esCategorico) {
-      fila.parentElement.querySelector(
-        `.p-mapeo[data-de="${CSS.escape(fila.dataset.clave || '')}"]`)?.remove();
-      return;
+  /* Pide la sugerencia y repinta.
+
+     Al cambiar el atributo, lo elegido antes ya no aplica: las categorías
+     son otras. Al editar las opciones (`editando`) el atributo es el mismo:
+     se conserva lo elegido a mano y se espera a que se deje de escribir.
+
+     Cada pedido invalida al anterior: una respuesta que llega tarde no puede
+     pisar el mapeo de otro atributo ni el de unas opciones ya cambiadas. */
+  const turnoDeMapeo = new WeakMap();
+  async function refrescarMapeo(fila, { editando = false } = {}) {
+    const turno = {};
+    turnoDeMapeo.set(fila, turno);
+    const vigente = () => fila.isConnected && turnoDeMapeo.get(fila) === turno;
+
+    const atributo = categoricoDeLaFila(fila);
+    const hayQueMapear = atributo && valoresDeLaFila(fila).length;
+    // El bloque de otro atributo se va ahora y no cuando conteste el
+    // servidor: mientras tanto diría —y mandaría— categorías ajenas.
+    if (!editando || !hayQueMapear) bloqueDeMapeo(fila)?.remove();
+    // Sin valores no hay tabla, y el motivo lo dice `avisarDeLaFila`.
+    if (!hayQueMapear) return;
+    if (editando) {
+      await new Promise((ok) => { setTimeout(ok, 350); });
+      if (!vigente()) return;
     }
-    const valores = valoresDeLaFila(fila);
-    if (!valores.length) return;
+    const rol = atributo.clave;
+    let mapeo = {};
+    let categorias;
     try {
       const r = await api.atributos.sugerirMapeo(
-        rol, valores.map((v) => v.valor), etiquetasDeLaFila(fila));
-      pintarMapeo(fila, atributo.etiqueta || rol, r.mapeo || {},
-                  r.categorias || []);
+        rol, valoresDeLaFila(fila).map((v) => v.valor), etiquetasDeLaFila(fila));
+      mapeo = r.mapeo || {};
+      categorias = r.categorias || [];
     } catch {
       // Sin sugerencia se mapea a mano: es peor no poder mapear que mapear
       // sin ayuda.
-      pintarMapeo(fila, atributo.etiqueta || rol, {},
-                  catalogo.categoriasDe(catalogoDeAtributos, rol));
+      categorias = catalogo.categoriasDe(catalogoDeAtributos, rol);
     }
+    if (!vigente()) return;
+    pintarMapeo(fila, atributo.etiqueta || rol, mapeo, categorias,
+                editando ? elegidosAMano(fila) : {});
   }
 
   /* R3.9.e — el campo de códigos según el tipo, y los avisos que van con él.
@@ -2034,6 +2084,12 @@ function abrirIngesta(destino, alTerminar) {
       } else if (tipo === 'cerrada' && !hayCodigos) {
         aviso = 'Sin etiquetas, sus valores se embeben crudos (el código, no la respuesta).';
       }
+    } else if (categoricoDeLaFila(fila) && !valoresDeLaFila(fila).length) {
+      // Nunca en silencio: sin tabla de mapeo hay que decir por qué. Si la
+      // muestra trae valores y la lista está vacía, es que se pasó del tope.
+      aviso = `No hay valores para mapear${muestraDe(fila).length
+        ? ' (la columna tiene demasiados valores distintos)' : ''}: `
+        + 'cargá las opciones, por ejemplo «1=Femenino; 2=Masculino».';
     }
     let nota = fila.querySelector('.p-aviso');
     if (!aviso) { nota?.remove(); return; }
@@ -2073,6 +2129,7 @@ function abrirIngesta(destino, alTerminar) {
     };
     fila.querySelector('.p-opciones').oninput = () => {
       ajustarFila(fila);
+      refrescarMapeo(fila, { editando: true });
       pedirPrevia(fila);
     };
     // R8.8 — la vista previa se actualiza en el momento en que se corrige.
@@ -2082,8 +2139,7 @@ function abrirIngesta(destino, alTerminar) {
   };
 
   function quitarFila(fila) {
-    fila.parentElement.querySelector(
-      `.p-mapeo[data-de="${CSS.escape(fila.dataset.clave)}"]`)?.remove();
+    bloqueDeMapeo(fila)?.remove();
     bloquePrevia(fila)?.remove();
     fila.remove();
   }
@@ -2413,14 +2469,20 @@ function abrirIngesta(destino, alTerminar) {
       pintarColumnaRespuesta(datosArchivo.encabezados);
 
       // Precarga las preguntas con las columnas que no son la de identidad.
-      // Fase 8 — con una muestra de sus valores para la vista previa: el
-      // archivo se leyó acá, así que se cuenta acá (contar no es componer
-      // texto, que sí es del servidor).
+      // Fase 8 — con una muestra de sus valores para la vista previa, y
+      // todos los distintos para poder mapearlos si se marca como
+      // demográfica: el archivo se leyó acá, así que se cuenta acá (contar no
+      // es componer texto, que sí es del servidor). Una columna con valores
+      // pero por encima del tope se trata como abierta.
       preguntas$.innerHTML = '';
       datosArchivo.encabezados
         .filter((h) => h !== (probable || ''))
-        .forEach((h) => agregarFila(h, '', undefined, null, '', null,
-          { muestra: calidad.muestraDeFilas(datosArchivo.filas, h) }));
+        .forEach((h) => {
+          const muestra = calidad.muestraDeFilas(datosArchivo.filas, h);
+          const valores = calidad.valoresDeFilas(datosArchivo.filas, h);
+          agregarFila(h, '', muestra.length && !valores.length ? 'abierta' : undefined,
+            null, '', valores, { muestra });
+        });
       if (!preguntas$.children.length) agregarFila();
 
       // El diagnóstico de calidad de un .csv lo hace el servidor con las
@@ -2600,8 +2662,7 @@ function abrirIngesta(destino, alTerminar) {
      objeto **es** un valor sin mapear, y mandarlo en `null` diría lo mismo
      con más ruido. */
   function mapeoDeLaFila(fila) {
-    const bloque = preguntas$.querySelector(
-      `.p-mapeo[data-de="${CSS.escape(fila.dataset.clave || '')}"]`);
+    const bloque = bloqueDeMapeo(fila);
     if (!bloque) return null;
     const mapeo = {};
     bloque.querySelectorAll('.m-cat').forEach((sel) => {
@@ -2632,8 +2693,7 @@ function abrirIngesta(destino, alTerminar) {
   function valoresSinMapear() {
     const pendientes = [];
     $$('.pregunta-fila', preguntas$).forEach((fila) => {
-      const bloque = preguntas$.querySelector(
-        `.p-mapeo[data-de="${CSS.escape(fila.dataset.clave || '')}"]`);
+      const bloque = bloqueDeMapeo(fila);
       if (!bloque) return;
       const sinMapear = [...bloque.querySelectorAll('.m-cat')]
         .filter((s) => !s.value)
@@ -3535,7 +3595,9 @@ const MS_ENTRE_CONSULTAS = 2000;
    mientras la carga avanza, que es exactamente lo que esta entrega vino a
    arreglar. */
 function cajaDeAvance() {
-  let caja = $('#resultado');
+  // En el documento, no en lo de este módulo: a la ingesta la abren también
+  // Panelistas y Cargas.
+  let caja = document.getElementById('resultado');
   if (!caja) {
     caja = document.createElement('div');
     caja.id = 'resultado';

@@ -20,9 +20,13 @@
 import * as api from '../api.js';
 import * as catalogo from '../catalogo.js';
 import {
-  $, $$, esc, encabezado, vacio, cargando, toast, modal, cerrarModal,
+  buscadorDePagina, esc, encabezado, vacio, cargando, toast, modal, cerrarModal,
   leerFormulario, alerta, confirmar, fechaCorta,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 let panelActual = null;
@@ -53,6 +57,7 @@ const rotuloCarga = (c) => [c.nombre, c.fecha_estudio ? fechaCorta(c.fecha_estud
   .filter(Boolean).join(' · ');
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   const [{ items: paneles }, delCatalogo, { items: cargas }, { items: encuestas }] =
     await Promise.all([

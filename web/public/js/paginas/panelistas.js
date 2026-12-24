@@ -10,10 +10,14 @@ import { editorDeClientes } from '../clientes.js';
 import * as estudio from '../estudio.js';
 import * as listaNegra from '../lista_negra.js';
 import {
-  $, $$, esc, encabezado, consentimientos, token, vacio, cargando, toast,
+  buscadorDePagina, esc, encabezado, consentimientos, token, vacio, cargando, toast,
   modal, cerrarModal, leerFormulario, confirmar, activarTokens, fechaCorta,
   fechaHora, hace, estado, alerta,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 /* R5.7.d — la versión del texto que se guarda con cada consentimiento.
 
@@ -90,6 +94,7 @@ const faltaEnElCatalogo = (clave) =>
    cerrado a propósito, para que las cuotas cierren.</div>`;
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   if (ctx.contexto?.idPersona) return renderFicha(main, ctx.contexto.idPersona);
 
@@ -181,7 +186,7 @@ export async function render(main, ctx) {
   // en esta pestaña: por eso volver mañana, o desde otra computadora, la
   // encuentra igual.
   const { retomarCargaEnCurso } = await import('./encuestas.js');
-  await retomarCargaEnCurso('carga', null, { alTerminar: cargarTabla });
+  await retomarCargaEnCurso('carga', null, { alTerminar: cargarTabla, main });
 }
 
 const CAMPO_INVALIDO = {
@@ -838,7 +843,7 @@ async function renderFicha(main, idPersona) {
     // R-LN.1 — el estado en la lista negra y, para quien gestiona, la acción.
     + listaNegra.bloqueDeFicha({
       idPersona, nombre: p.nombre, entrada: ficha.lista_negra, actor: contexto.actor,
-      alCambiar: () => renderFicha(main, idPersona),
+      alCambiar: () => main.isConnected && renderFicha(main, idPersona),
     }) + `
     <div class="grid-2">
       <div class="stack">

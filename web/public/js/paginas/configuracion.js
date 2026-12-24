@@ -19,9 +19,13 @@
 import * as api from '../api.js';
 import * as catalogo from '../catalogo.js';
 import {
-  $, $$, esc, encabezado, vacio, cargando, toast, modal, cerrarModal,
+  buscadorDePagina, esc, encabezado, vacio, cargando, toast, modal, cerrarModal,
   leerFormulario, alerta, confirmar, fechaHora,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 let solapa = 'usuarios';
@@ -60,6 +64,7 @@ const ACCIONES = {
 };
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
 
   if (ctx.actor?.rol !== 'admin') {

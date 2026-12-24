@@ -12,13 +12,18 @@
 
 import * as api from '../api.js';
 import {
-  $, $$, esc, encabezado, vacio, cargando, toast, activarTokens,
+  buscadorDePagina, esc, encabezado, vacio, cargando, toast, activarTokens,
   fechaHora, token, alerta,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   main.innerHTML = encabezado('Cumplimiento', 'y privacidad',
     'Separación de stores, retiros de consentimiento y bajas pendientes.') + `
