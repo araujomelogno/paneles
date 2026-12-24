@@ -964,8 +964,11 @@ Desde el PEDIDO de las preguntas sin texto (D109, solo pantalla):
   pregunta (`esPregunta`: ni demográfica, ni «no guardar», ni la columna que
   identifica), o frena con su nombre (`loQueFalta`). No vuelvan a filtrar por
   `codigo && texto`.
-- **La columna que identifica no viaja en `preguntas`**: en la lista, sin rol,
-  se embebe.
+- **La columna que identifica y la del ID de respuesta no se embeben** (D110):
+  las saca `ingesta.sin_identificadoras`, en la ruta y al procesar cada lote.
+  Desde D93 el plan identifica por `__id_persona`, así que `despivotar` ya no
+  las reconoce. La segunda barrera cubre los planes congelados de antes: no la
+  saquen por repetida.
 - **El código es la columna con la que el servidor busca la respuesta.** Si la
   pantalla lo propone o se edita, las filas se renombran
   (`calidad.renombrarColumnas`), y **solo** las de las preguntas: la huella de

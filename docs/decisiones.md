@@ -6494,3 +6494,42 @@ reproceso y en las temáticas.
 **Dónde vive.** `web/public/js/calidad.js`,
 `web/public/js/paginas/encuestas.js`, `web/public/css/estilo.css`. Pruebas:
 `functions/tests/test_pantallas_preguntas_sin_texto_en_excel.py`.
+
+## D110 · Lo que identifica a la persona no se embebe, lo mande quien lo mande
+
+Es la mitad de servidor de la D109: la pantalla ya no manda la columna que
+identifica como una pregunta más, pero la ruta la seguía aceptando.
+
+**La causa.** Hasta la carga mixta (D93) los lotes identificaban por la columna
+del archivo, y `ingesta.despivotar` saltea la columna por la que identifica:
+que viniera en `preguntas` no cambiaba nada. Desde entonces el plan identifica
+por `__id_persona`, la que agrega el reconocimiento, y la original pasó a ser
+una columna cualquiera. Sin marcarse como demográfica, su valor se embebía:
+«Celular del panelista → 099…» en el store que solo puede tener `id_persona`.
+La revisión decía que no iba, porque miraba la columna original.
+
+- **La regla está una vez** (`ingesta.sin_identificadoras`): saca de la lista
+  la columna identificadora y la del ID de respuesta, salvo la marcada como
+  demográfica, que nunca se embebió y cuyo valor va a la ficha.
+- **Se aplica en dos lugares, y hacen falta los dos.** En la ruta, antes de
+  separar la revisión de la confirmación: las dos salen de la misma lista. Y al
+  procesar cada lote, con lo que el plan guarda en `identificacion`: lo
+  encolado, detenido o fallido antes del despliegue se procesa con su plan
+  viejo, y reanudarlo habría vuelto a escribir el dato.
+- **La revisión dice por qué** quedó afuera cada una, en lugar de «no se declaró
+  en la lista de variables».
+- **Lo ya cargado se busca y no se borra solo.**
+  `scripts/revisar_columna_identificadora.py` lista las encuestas con el
+  problema y cuántas respuestas de esa columna quedan. Se limpia con el
+  reproceso, excluyendo la variable: se lleva las respuestas, su historial y
+  sus vectores. El mismo script comprueba después que no quede nada.
+
+**Lo que se descartó.** Rechazar la carga con un error: la columna no molesta,
+alcanza con no tomarla, y la revisión lo informa. Que `despivotar` reciba varias
+columnas a saltear: la pregunta igual se habría creado en el store semántico,
+con su texto y sus etiquetas. Y una migración que borrara lo encontrado: qué
+hacer con un dato personal que salió de su lugar lo decide una persona.
+
+**Dónde vive.** `functions/panel_api/ingesta.py`, `ruteo.py`, `diferida.py`,
+`resumen_ingesta.py`, `scripts/revisar_columna_identificadora.py`. Pruebas:
+`functions/tests/test_bug_identificadora_embebida.py`.

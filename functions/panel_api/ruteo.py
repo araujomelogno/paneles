@@ -2609,6 +2609,11 @@ def ingestar_carga(ctx, actor, params, cuerpo, consulta):
         raise DatosInvalidos(
             "La columna del ID de respuesta tiene que ser otra que la "
             "identificadora.", {"campo": "columna_respuesta"})
+    # D110 — lo que identifica no es una pregunta del estudio y no se embebe.
+    # Una sola vez, antes de separar los dos caminos: la revisión y el plan
+    # que se congela salen de esta misma lista.
+    preguntas = mod_ingesta.sin_identificadoras(
+        preguntas, demograficas, columna_id, columna_respuesta)
     with cronometro.parte("reconocer"):
         reconocido = reconocimiento.reconocer(
             ctx.boveda, encuesta, filas, columna_id, tipo_id, origen,
@@ -2624,7 +2629,8 @@ def ingestar_carga(ctx, actor, params, cuerpo, consulta):
     if _revision_pedida(cuerpo):
         resumen = resumen_ingesta.resumir(
             _plan_de(cuerpo, columna_id=columna_id, origen=origen,
-                     preguntas=preguntas, demograficas=demograficas, modo=modo),
+                     preguntas=preguntas, demograficas=demograficas, modo=modo,
+                     columna_respuesta=columna_respuesta),
             filas, panel=encuesta.get("panel_id") if de_panel else None,
             evidencia=evidencia,
             destino_tipo="encuesta" if de_panel else "carga",

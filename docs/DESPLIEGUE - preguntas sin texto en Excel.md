@@ -6,6 +6,10 @@
 **Qué cambia:** solo la pantalla. Ni bóveda, ni semántico, ni secretos, ni
 `functions/.env`, ni funciones. **Costo:** US$ 0.
 
+> Si se despliega junto con la D110, seguir «DESPLIEGUE - columna
+> identificadora fuera del store semántico», que incluye este hosting, y volver
+> acá solo para las comprobaciones del punto 3.
+
 ## 1. El proyecto, antes que nada
 
 ```bash

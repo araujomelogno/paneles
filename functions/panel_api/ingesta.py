@@ -104,6 +104,25 @@ def respuesta_de(pregunta, valor):
     return etiqueta, componer_texto(pregunta["texto"], mostrada), None
 
 
+def sin_identificadoras(preguntas, demograficas, *columnas):
+    """Las preguntas del estudio: las del archivo menos las que identifican.
+
+    `columnas` son la que identifica a la persona y la del ID de respuesta,
+    **como se llaman en el archivo**. Desde la carga mixta (D93) el plan
+    identifica por `reconocimiento.COLUMNA_PERSONA`, así que `despivotar`
+    —que saltea la columna por la que identifica— ya no reconoce a la
+    original: un celular o un correo que viniera en la lista se embebía
+    (D110). Es la regla dura #1, y por eso no alcanza con que la pantalla no
+    la mande.
+
+    Una marcada como demográfica se queda: no se embebe —la saca
+    `cargas.ingestar`— y su valor va a la ficha, en la bóveda.
+    """
+    identifican = {str(c).strip() for c in columnas if c} - set(demograficas or {})
+    return [p for p in preguntas or []
+            if str(p.get("codigo") or "").strip() not in identifican]
+
+
 def despivotar(filas, preguntas, columna_id, descartes=None):
     """Ancho → largo. Devuelve `[(id_en_origen, codigo, etiqueta, texto)]`.
 

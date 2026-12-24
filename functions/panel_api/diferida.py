@@ -775,7 +775,7 @@ def _ingestar_el_lote(conn_boveda, conn_semantica, trabajo, filas, proveedor):
     de consentimiento, el guardrail de PII y la idempotencia valgan igual por
     esta vía sin haberlos vuelto a escribir.
     """
-    from . import cargas, cargas_borrado, encuestas, mensajes, reproceso
+    from . import cargas, cargas_borrado, encuestas, ingesta, mensajes, reproceso
 
     plan = trabajo["plan"] or {}
     # D85 · R-CF.5 — un envío no es una ingesta: su lote son personas a las
@@ -808,7 +808,13 @@ def _ingestar_el_lote(conn_boveda, conn_semantica, trabajo, filas, proveedor):
         # viajan adentro de cada pregunta del plan.
         "normalizacion": plan.get("normalizacion"),
     }
-    preguntas = plan.get("preguntas") or []
+    # D110 — la ruta ya no congela en el plan las columnas que identifican,
+    # pero un trabajo encolado, detenido o fallido antes de eso se procesa con
+    # el plan que tenía. Lo que se eligió está en `identificacion`.
+    identificacion = plan.get("identificacion") or {}
+    preguntas = ingesta.sin_identificadoras(
+        plan.get("preguntas"), plan.get("demograficas"),
+        identificacion.get("columna_id"), identificacion.get("columna_respuesta"))
     if trabajo["destino_tipo"] == "encuesta":
         return encuestas.ingestar(conn_boveda, conn_semantica,
                                   trabajo["destino_id"], preguntas, filas,
