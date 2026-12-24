@@ -134,10 +134,15 @@ def test_el_panel_de_calidad_no_le_propone_nada_a_una_demografica():
     assert "export function soloSemanticas" in CALIDAD_JS
     pintar = _cuerpo_de_la_funcion(ENCUESTAS_JS, "pintarCalidad")
     # Desde el PEDIDO del celular el filtro saca también la columna que
-    # identifica (`noSeEmbebe` = demográfica o columna de identidad).
+    # identifica (`noSeEmbebe` = demográfica o columna de identidad). Desde la
+    # D109 las dos cosas las dice `esPregunta`, para todo el modal; en el
+    # navegador lo prueba `test_pantallas_preguntas_sin_texto_en_excel`.
     assert "calidad.soloSemanticas(diagnostico, noSeEmbebe)" in pintar
-    assert re.search(r"const noSeEmbebe = \(codigo\) => esDemografica\(codigo\)",
+    assert re.search(r"const noSeEmbebe = \(codigo\) => \{\s*const fila = filaDe\(codigo\);"
+                     r"\s*return fila \? !esPregunta\(fila\) : identifica\(codigo\);",
                      ENCUESTAS_JS)
+    assert ("const esPregunta = (fila) => !rolDe(fila) && !identifica(columnaDe(fila));"
+            in ENCUESTAS_JS)
     assert "calidad.panelHtml(visible" in pintar
     assert "calidad.activarPanel(destino, visible" in pintar
 

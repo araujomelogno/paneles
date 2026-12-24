@@ -1473,7 +1473,16 @@ function parsearCSV(texto) {
 
 function aObjetos(matriz) {
   if (!matriz.length) return { encabezados: [], filas: [] };
-  const encabezados = matriz[0].map((h) => String(h).trim());
+  // Dos columnas con el mismo encabezado son dos columnas: con un solo nombre,
+  // la segunda pisaría a la primera sin que nadie se entere.
+  const vistos = new Set();
+  const encabezados = matriz[0].map((h) => {
+    const base = String(h).trim();
+    let nombre = base;
+    for (let n = 2; base && vistos.has(nombre); n += 1) nombre = `${base} (${n})`;
+    vistos.add(nombre);
+    return nombre;
+  });
   const filas = matriz.slice(1).map((valores) => {
     const objeto = {};
     encabezados.forEach((h, i) => { if (h) objeto[h] = valores[i]; });
@@ -1530,6 +1539,19 @@ const DEMOGRAFICOS = () => [
    guarda fecha de nacimiento y deriva el tramo—. Tiene que coincidir con
    `sav.SOLO_EXCLUIR`. */
 const SOLO_EXCLUIR = '(no guardar)';
+
+/* Un encabezado de Excel que pide un dato de la persona. Con el texto ya
+   propuesto, confirmar sin mirar lo embebería. Los correos, teléfonos y
+   cédulas los detecta el servidor por sus valores (`calidad_dato`); esto
+   cubre lo que un patrón de valores no ve. Es un indicio y no bloquea. */
+const PARECE_PERSONAL = /\bapellidos?\b|nombre completo|\bsu (nombre|direcci[oó]n)\b|\bdomicilio\b|fecha de nacimiento/i;
+
+/* Cuántas filas nombra un aviso. Con más, dice cuántas faltan nombrar: todas
+   quedan marcadas en la lista. */
+const MAX_FILAS_NOMBRADAS = 20;
+const nombrarFilas = (nombres) => nombres.slice(0, MAX_FILAS_NOMBRADAS).join(', ')
+  + (nombres.length > MAX_FILAS_NOMBRADAS
+    ? ` y ${nombres.length - MAX_FILAS_NOMBRADAS} más` : '');
 
 /* Las opciones de una cerrada se escriben "1=Fernet; 2=Whisky". */
 function parsearOpciones(texto) {
@@ -1656,7 +1678,9 @@ function abrirIngesta(destino, alTerminar) {
           <span class="dz-texto">Elegí el .sav, .xlsx o .csv del export de campo</span>
           <span class="dz-hint">Una fila por individuo, una columna por pregunta.
             Con un <strong>.sav</strong> de SPSS, los textos de las preguntas y las
-            etiquetas de respuesta se precargan solas desde el archivo.</span>
+            etiquetas de respuesta se precargan solas desde el archivo. Con un
+            <strong>.xlsx</strong> o <strong>.csv</strong>, un encabezado largo se
+            propone como texto de su pregunta.</span>
         </div>
         <input type="file" id="archivo" accept=".sav,.xlsx,.xls,.csv,.tsv,.txt" class="hidden" />
         <div id="resumen-archivo" class="field-hint"></div>
@@ -1831,6 +1855,35 @@ function abrirIngesta(destino, alTerminar) {
   const preguntas$ = $('#preguntas', caja);
   const TIPOS = ['cerrada', 'abierta', 'escala', 'numerica'];
 
+  /* ── Qué es cada fila para la ingesta ──────────────────────────────
+
+     Una fila es una pregunta del estudio, o no lo es: porque está marcada
+     como demográfica (o «no guardar») o porque es la columna que identifica
+     a la fila. Solo una pregunta se embebe, necesita texto y viaja con su
+     código; el resto se nombra por su columna. */
+  const filasDeVariables = () => $$('.pregunta-fila', preguntas$);
+  const codigoDe = (fila) => fila.querySelector('.p-codigo').value.trim();
+  const textoDe = (fila) => fila.querySelector('.p-texto').value.trim();
+  const rolDe = (fila) => fila.querySelector('.p-rol').value;
+  /* Con un `.sav`, y en una fila agregada a mano, la columna es el código. */
+  const columnaDe = (fila) => fila.dataset.columna || codigoDe(fila);
+  /* La del respondente y la del ID de respuesta, si se declaró. */
+  const identificadoras = () => ['#columna-id', '#columna-respuesta']
+    .map((id) => $(id, caja).value).filter(Boolean);
+  const identifica = (columna) => identificadoras().includes(columna);
+  const esPregunta = (fila) => !rolDe(fila) && !identifica(columnaDe(fila));
+  /* Una fila agregada a mano y sin tocar no es de ninguna columna. */
+  const enBlanco = (fila) => !fila.dataset.codigoInicial && !codigoDe(fila)
+    && !textoDe(fila) && !rolDe(fila);
+  const faltaTexto = (fila) => esPregunta(fila) && !enBlanco(fila) && !textoDe(fila);
+  const faltaCodigo = (fila) => !enBlanco(fila)
+    && !(esPregunta(fila) ? codigoDe(fila) : columnaDe(fila));
+
+  /* Lo que falta se marca recién cuando se intentó ingestar: un Excel nace
+     con los textos vacíos, y una lista entera en rojo antes de empezar no
+     señala nada. */
+  let exigirCompletas = false;
+
   const opcionesDeRol = (rol) => [
     ['', 'Pregunta del estudio'],
     ...DEMOGRAFICOS().map(([campo, etiqueta]) => [campo, `Demográfica · ${etiqueta}`]),
@@ -1858,7 +1911,11 @@ function abrirIngesta(destino, alTerminar) {
   /* Fase 8 — además de lo que se ve, cada fila guarda tres cosas: el texto
      y las etiquetas **originales** del archivo (para poder volver y para que
      la ingesta las conserve), las decisiones de normalización elegidas, y
-     una muestra de valores reales para la vista previa. */
+     una muestra de valores reales para la vista previa.
+
+     Y de dónde salió: `columna` es la del `.csv` o `.xlsx` (el código se
+     puede editar, la columna no cambia) y `codigoInicial`, el código con el
+     que se pidió el diagnóstico de calidad. */
   const filaPregunta = (codigo = '', texto = '', tipo = 'cerrada',
                         opciones = null, rol = '', valores = null, extra = {}) => `
     <div class="pregunta-fila" data-tenia-etiquetas="${opciones ? '1' : '0'}"
@@ -1866,6 +1923,8 @@ function abrirIngesta(destino, alTerminar) {
          data-norm="{}"
          data-texto-original="${esc(extra.textoOriginal || '')}"
          data-opciones-originales="${esc(JSON.stringify(opciones || null))}"
+         data-columna="${esc(extra.columna || '')}"
+         data-codigo-inicial="${esc(codigo)}"
          data-muestra="${esc(JSON.stringify(extra.muestra || []))}">
       <input type="text" class="p-codigo" placeholder="P1" value="${esc(codigo)}" />
       <input type="text" class="p-texto" placeholder="Texto de la pregunta" value="${esc(texto)}" />
@@ -2067,15 +2126,35 @@ function abrirIngesta(destino, alTerminar) {
       : tipo === 'numerica' ? 'Solo valores especiales: 98=No sabe; 99=No contesta'
       : '1=Fernet; 2=Whisky';
 
-    avisarDeLaFila(fila, tipo, rol, admiteCodigos);
+    marcarFaltantes(fila);
   }
 
-  function avisarDeLaFila(fila, tipo, rol, admiteCodigos) {
+  function marcarFaltantes(fila) {
+    [['.p-texto', faltaTexto], ['.p-codigo', faltaCodigo]].forEach(([campo, falta]) => {
+      const campo$ = fila.querySelector(campo);
+      if (exigirCompletas && falta(fila)) campo$.setAttribute('aria-invalid', 'true');
+      else campo$.removeAttribute('aria-invalid');
+    });
+    avisarDeLaFila(fila);
+  }
+
+  function avisarDeLaFila(fila) {
+    const tipo = fila.querySelector('.p-tipo').value;
+    const rol = rolDe(fila);
     const teniaEtiquetas = fila.dataset.teniaEtiquetas === '1';
     const hayCodigos = Boolean(
       fila.querySelector('.p-opciones').value || fila.dataset.opcionesGuardadas);
     let aviso = '';
-    if (rol === '') {
+    if (exigirCompletas && faltaTexto(fila)) {
+      aviso = 'Falta el texto de la pregunta.';
+    } else if (exigirCompletas && faltaCodigo(fila)) {
+      aviso = 'Falta el código.';
+    } else if (rol === '' && identifica(columnaDe(fila))) {
+      aviso = 'Identifica a cada fila: no se embebe y no necesita texto.';
+    } else if (rol === '' && fila.dataset.columna && PARECE_PERSONAL.test(textoDe(fila))) {
+      aviso = 'Parece un dato personal. Si lo es, marcala como demográfica: '
+        + 'no puede ir al store semántico.';
+    } else if (rol === '') {
       // Da igual si las etiquetas venían del archivo o las escribió alguien
       // recién: en los dos casos se pierden, y en los dos hay que avisar
       // antes de confirmar.
@@ -2133,7 +2212,11 @@ function abrirIngesta(destino, alTerminar) {
       pedirPrevia(fila);
     };
     // R8.8 — la vista previa se actualiza en el momento en que se corrige.
-    fila.querySelector('.p-texto').oninput = () => pedirPrevia(fila);
+    fila.querySelector('.p-texto').oninput = () => {
+      marcarFaltantes(fila);
+      pedirPrevia(fila);
+    };
+    fila.querySelector('.p-codigo').oninput = () => marcarFaltantes(fila);
     ajustarFila(fila);
     if (rol) refrescarMapeo(fila);
   };
@@ -2155,8 +2238,11 @@ function abrirIngesta(destino, alTerminar) {
   let diagnostico = null;
   const aplicados = new Set();
 
-  const filaDe = (codigo) => $$('.pregunta-fila', preguntas$).find(
-    (f) => f.querySelector('.p-codigo').value.trim() === codigo);
+  /* El diagnóstico nombra a cada variable con el código que tenía cuando se
+     pidió: editarlo después no puede dejar a sus acciones sin fila. */
+  const codigoDelDiagnostico = (fila) => fila.dataset.codigoInicial || codigoDe(fila);
+  const filaDe = (codigo) => filasDeVariables().find(
+    (f) => codigoDelDiagnostico(f) === codigo);
   const normDe = (fila) => {
     try { return JSON.parse(fila.dataset.norm || '{}'); } catch { return {}; }
   };
@@ -2190,8 +2276,8 @@ function abrirIngesta(destino, alTerminar) {
 
   function pintarPrevia(fila, previa) {
     let bloque = bloquePrevia(fila);
-    // Solo para las preguntas del estudio: una demográfica no se embebe.
-    if (fila.querySelector('.p-rol').value !== '') { bloque?.remove(); return; }
+    // Solo para las preguntas del estudio: lo demás no se embebe.
+    if (!esPregunta(fila)) { bloque?.remove(); return; }
     if (!bloque) {
       bloque = document.createElement('div');
       bloque.className = 'p-previa';
@@ -2219,6 +2305,7 @@ function abrirIngesta(destino, alTerminar) {
     if (volver) {
       volver.onclick = () => {
         fila.querySelector('.p-texto').value = fila.dataset.textoOriginal;
+        marcarFaltantes(fila);
         pedirPrevia(fila, 0);
       };
     }
@@ -2228,7 +2315,7 @@ function abrirIngesta(destino, alTerminar) {
      una vista previa por tecla sería ruido para el servidor y para la vista. */
   function pedirPrevia(fila, espera = 350) {
     clearTimeout(fila._relojPrevia);
-    if (fila.querySelector('.p-rol').value !== '') { bloquePrevia(fila)?.remove(); return; }
+    if (!esPregunta(fila)) { bloquePrevia(fila)?.remove(); return; }
     const muestra = muestraDe(fila);
     if (!muestra.length && !diagnostico) return;
     fila._relojPrevia = setTimeout(async () => {
@@ -2292,15 +2379,15 @@ function abrirIngesta(destino, alTerminar) {
     });
   }
 
-  /* ¿La variable está marcada como demográfica? Va a la bóveda, no se
-     embebe, y el panel de calidad no tiene nada que proponerle. */
-  const esDemografica = (codigo) => Boolean(filaDe(codigo)?.querySelector('.p-rol').value);
-  /* Lo mismo la columna que identifica: resuelve a la persona y nunca se
-     embebe. Sin esto, el celular elegido como identificador salía como
-     «posibles datos personales», sobre una columna que no puede llegar al
-     store semántico (PEDIDO del celular, parte 2). */
-  const noSeEmbebe = (codigo) => esDemografica(codigo)
-    || codigo === $('#columna-id', caja).value;
+  /* El panel de calidad no tiene nada que proponerle a lo que no se embebe:
+     ni a una demográfica, que va a la bóveda, ni a la columna que identifica,
+     que resuelve a la persona. Sin esto, el celular elegido como
+     identificador salía como «posibles datos personales», sobre una columna
+     que no llega al store semántico (PEDIDO del celular, parte 2). */
+  const noSeEmbebe = (codigo) => {
+    const fila = filaDe(codigo);
+    return fila ? !esPregunta(fila) : identifica(codigo);
+  };
 
   function pintarCalidad() {
     const destino = $('#calidad-panel', caja);
@@ -2332,14 +2419,16 @@ function abrirIngesta(destino, alTerminar) {
     const filas = $$('.pregunta-fila', preguntas$)
       .filter((f) => f.querySelector('.p-rol').value === '');
     const preguntas = filas.map((f, i) => {
-      const p = preguntaDeFila(f, i + 1);
-      return { ...p, texto: p.texto || p.codigo };
+      const codigo = codigoDelDiagnostico(f);
+      return { ...preguntaDeFila(f, i + 1), codigo, texto: textoDe(f) || codigo };
     }).filter((p) => p.codigo);
     try {
       const cuerpo = datosArchivo.savBase64
         ? { preguntas, muestras: Object.fromEntries(filas.map(
-            (f) => [f.querySelector('.p-codigo').value.trim(), muestraDe(f)])) }
-        : { preguntas, filas: datosArchivo.filas };
+            (f) => [codigoDelDiagnostico(f), muestraDe(f)])) }
+        : { preguntas, filas: calidad.renombrarColumnas(datosArchivo.filas, new Map(
+            filasDeVariables().filter((f) => f.dataset.columna)
+              .map((f) => [f.dataset.columna, codigoDelDiagnostico(f)]))) };
       const nuevo = await api.calidadDato.diagnostico(
         { ...cuerpo, valores_no_respuesta: listaNoRespuesta() });
       const conservados = (diagnostico?.hallazgos || [])
@@ -2386,10 +2475,21 @@ function abrirIngesta(destino, alTerminar) {
   };
   // Cambiar la columna que identifica cambia qué se embebe: el panel de
   // calidad se vuelve a filtrar con la elección vigente.
-  $('#columna-id', caja).addEventListener('change', () => {
+  let identificaban = [];
+  function repasarIdentificadoras() {
+    const cambiaron = [...identificaban, ...identificadoras()];
+    identificaban = identificadoras();
     pintarCalidad();
+    filasDeVariables().filter((f) => cambiaron.includes(columnaDe(f))).forEach((f) => {
+      marcarFaltantes(f);
+      pedirPrevia(f, 0);
+    });
+  }
+  $('#columna-id', caja).addEventListener('change', () => {
+    repasarIdentificadoras();
     proponerTipo();
   });
+  $('#columna-respuesta', caja).addEventListener('change', repasarIdentificadoras);
   const tipoId$ = $('#tipo-identificador', caja);
   const refrescarAyudaIdentificador = (propuesto = false) => {
     $('#hint-identificador', caja).innerHTML = (propuesto
@@ -2436,7 +2536,12 @@ function abrirIngesta(destino, alTerminar) {
     zona.classList.remove('activa');
     if (e.dataTransfer.files[0]) cargarArchivo(e.dataTransfer.files[0]);
   };
-  entrada.onchange = (e) => { if (e.target.files[0]) cargarArchivo(e.target.files[0]); };
+  entrada.onchange = () => {
+    const [archivo] = entrada.files;
+    // Sin vaciarlo, volver a elegir el mismo archivo no dispara nada.
+    entrada.value = '';
+    if (archivo) cargarArchivo(archivo);
+  };
   /* R-WA.6 (D98) — las respuestas de WhatsApp llegan como un `.sav` armado
      por el servidor con el diccionario del Flow: entran por el mismo camino
      que uno elegido a mano, y el aviso de lo que quedó sin etiqueta se queda
@@ -2449,7 +2554,31 @@ function abrirIngesta(destino, alTerminar) {
     cargarArchivo(destino.archivoInicial);
   }
 
+  /* El código y el texto que se proponen para cada columna de un `.csv` o
+     `.xlsx`. Con encabezados largos el código es nuestro (`P1`…), y hay que
+     saber cuáles usa ya la encuesta: sus cargas escriben el mismo
+     cuestionario, y un `P1` repetido pisaría las respuestas de otra pregunta. */
+  async function proponerPreguntas(columnas) {
+    const propuesta = calidad.proponerPreguntas(columnas);
+    if (!propuesta.some((p) => p.texto)) return { propuesta, aviso: '' };
+    try {
+      const { preguntas } = await api.reproceso.preguntasDeCarga(encuesta.id);
+      return { propuesta: calidad.proponerPreguntas(columnas, preguntas), aviso: '' };
+    } catch (error) {
+      // Todavía no tiene ninguna: es su primera carga.
+      if (error.status === 404) return { propuesta, aviso: '' };
+      // No se pudo saber. El encabezado entero no choca con ningún código.
+      return {
+        propuesta: propuesta.map((p) => ({ ...p, codigo: p.texto ? p.columna : p.codigo })),
+        aviso: `No se pudieron leer las preguntas que la encuesta ya tiene (${error.message}). `
+          + 'Para no pisar ninguna, el código de cada una quedó con el encabezado entero. '
+          + 'Volvé a elegir el archivo para reintentar.',
+      };
+    }
+  }
+
   async function cargarArchivo(archivo) {
+    exigirCompletas = false;
     try {
       // `await`, no `return` pelado: sin él la promesa se va sin pasar por
       // el catch de acá y el error queda como «uncaught in promise», con la
@@ -2468,32 +2597,47 @@ function abrirIngesta(destino, alTerminar) {
       proponerTipo();
       pintarColumnaRespuesta(datosArchivo.encabezados);
 
-      // Precarga las preguntas con las columnas que no son la de identidad.
+      // Una fila por columna, también la que identifica: se propuso por su
+      // nombre («Identifique la marca…» empieza igual que `id`), y al elegir
+      // otra, sin su fila se perdería sin que nadie se entere. Mientras se
+      // arman los códigos se puede elegir otro archivo: gana el último.
+      preguntas$.innerHTML = cargando('6vh');
+      const elegido = datosArchivo;
+      const { propuesta, aviso } = await proponerPreguntas(datosArchivo.encabezados);
+      if (datosArchivo !== elegido) return;
+      // Lo que decía de otro archivo ya no vale.
+      avisarEnIngesta(aviso ? alerta(aviso, 'warn') : '');
+      const conTexto = propuesta.filter((p) => p.texto).length;
+      if (conTexto) {
+        $('#resumen-archivo', caja).textContent +=
+          ` ${conTexto} encabezado(s) se propusieron como texto de su pregunta: `
+          + 'revisalos antes de confirmar, es lo que se vectoriza.';
+      }
+
       // Fase 8 — con una muestra de sus valores para la vista previa, y
       // todos los distintos para poder mapearlos si se marca como
       // demográfica: el archivo se leyó acá, así que se cuenta acá (contar no
       // es componer texto, que sí es del servidor). Una columna con valores
       // pero por encima del tope se trata como abierta.
       preguntas$.innerHTML = '';
-      datosArchivo.encabezados
-        .filter((h) => h !== (probable || ''))
-        .forEach((h) => {
-          const muestra = calidad.muestraDeFilas(datosArchivo.filas, h);
-          const valores = calidad.valoresDeFilas(datosArchivo.filas, h);
-          agregarFila(h, '', muestra.length && !valores.length ? 'abierta' : undefined,
-            null, '', valores, { muestra });
-        });
+      propuesta.forEach(({ columna, codigo, texto }) => {
+        const muestra = calidad.muestraDeFilas(datosArchivo.filas, columna);
+        const valores = calidad.valoresDeFilas(datosArchivo.filas, columna);
+        agregarFila(codigo, texto, muestra.length && !valores.length ? 'abierta' : undefined,
+          null, '', valores, { muestra, columna, textoOriginal: texto });
+      });
       if (!preguntas$.children.length) agregarFila();
+      identificaban = identificadoras();
 
       // El diagnóstico de calidad de un .csv lo hace el servidor con las
       // filas, igual que el de un .sav.
       aplicados.clear();
       try {
         mostrarDiagnostico(await api.calidadDato.diagnostico({
-          preguntas: datosArchivo.encabezados
-            .filter((h) => h !== (probable || ''))
-            .map((h, i) => ({ codigo: h, texto: h, tipo: 'cerrada', orden: i + 1 })),
-          filas: datosArchivo.filas,
+          preguntas: propuesta.map(({ codigo, texto }, i) => (
+            { codigo, texto: texto || codigo, tipo: 'cerrada', orden: i + 1 })),
+          filas: calidad.renombrarColumnas(datosArchivo.filas,
+            new Map(propuesta.map((p) => [p.columna, p.codigo]))),
           ...(diagnostico ? { valores_no_respuesta: listaNoRespuesta() } : {}),
         }));
       } catch {
@@ -2564,6 +2708,7 @@ function abrirIngesta(destino, alTerminar) {
         v.codigo, v.texto, v.tipo, v.opciones, v.demografica_sugerida || '',
         v.valores, { textoOriginal: v.texto_del_archivo || '', muestra: v.muestra }));
     if (!preguntas$.children.length) agregarFila();
+    identificaban = identificadoras();
 
     // Fase 8 — el diagnóstico y la vista previa de cada variable.
     aplicados.clear();
@@ -2643,9 +2788,9 @@ function abrirIngesta(destino, alTerminar) {
      alta necesita. */
   function marcadoDemografico() {
     const marcado = {};
-    $$('.pregunta-fila', preguntas$).forEach((fila) => {
-      const codigo = fila.querySelector('.p-codigo').value.trim();
-      const rol = fila.querySelector('.p-rol').value;
+    filasDeVariables().forEach((fila) => {
+      const codigo = columnaDe(fila);
+      const rol = rolDe(fila);
       if (!codigo || !rol) return;
       // R-MAP.1 — el campo y, cuando es un atributo categórico, qué
       // categoría le corresponde a cada valor del archivo. El backend
@@ -2655,6 +2800,51 @@ function abrirIngesta(destino, alTerminar) {
       marcado[codigo] = mapeo ? { campo: rol, mapeo } : rol;
     });
     return marcado;
+  }
+
+  /* Las variables que viajan: las preguntas con su código, y las demográficas
+     con su columna y sin exigirles texto —la revisión las muestra yendo a la
+     bóveda, y sus opciones traducen los códigos del archivo—. La columna que
+     identifica no viaja: no es una pregunta, y en la lista se embebería. */
+  const preguntasAEnviar = () => filasDeVariables()
+    .map((fila, i) => [fila, preguntaDeFila(fila, i + 1)])
+    .filter(([fila]) => !enBlanco(fila) && (rolDe(fila) || esPregunta(fila)))
+    .map(([fila, p]) => (rolDe(fila) ? { ...p, codigo: columnaDe(fila) } : p));
+
+  /* Con qué nombre viaja cada columna de un `.csv` o `.xlsx`: la de una
+     pregunta, con su código; las demás, con el del archivo. Así el mismo
+     archivo subido dos veces manda las mismas filas, y el servidor lo
+     reconoce como repetido. */
+  const nombresDeColumnas = () => new Map(filasDeVariables()
+    .filter((f) => f.dataset.columna && esPregunta(f))
+    .map((f) => [f.dataset.columna, codigoDe(f)]));
+
+  /* Por qué todavía no se puede ingestar, o `''`. Ninguna fila se descarta
+     en silencio: o viaja, o no es una pregunta, o frena con su nombre. */
+  function loQueFalta() {
+    const filas = filasDeVariables().filter((f) => !enBlanco(f));
+    const nombreDe = (fila) => codigoDe(fila) || fila.dataset.codigoInicial
+      || textoDe(fila) || `fila ${filasDeVariables().indexOf(fila) + 1}`;
+    const sinTexto = filas.filter(faltaTexto).map(nombreDe);
+    const sinCodigo = filas.filter(faltaCodigo).map(nombreDe);
+
+    // Dos columnas con el mismo nombre se pisarían. Cuentan también las del
+    // archivo que no tienen fila: la que identifica y las que se quitaron.
+    const conFila = new Set(filas.map(columnaDe));
+    const nombres = [
+      ...filas.map((f) => (esPregunta(f) ? codigoDe(f) : columnaDe(f))),
+      ...(datosArchivo.savBase64 ? [] : datosArchivo.encabezados.filter((h) => !conFila.has(h))),
+    ].filter(Boolean);
+    const repetidos = [...new Set(nombres.filter((n, i) => nombres.indexOf(n) !== i))];
+
+    return [
+      sinTexto.length && `Falta el texto en: ${nombrarFilas(sinTexto)}. Es lo que se embebe: `
+        + 'escribilo, marcá la variable como demográfica o «no guardar», o quitala con la ×.',
+      sinCodigo.length && `Falta el código en: ${nombrarFilas(sinCodigo)}.`,
+      repetidos.length && `Código repetido: ${nombrarFilas(repetidos)}. Cada variable necesita `
+        + 'el suyo, y no puede ser el de otra columna del archivo.',
+      !filas.length && 'No quedó ninguna variable para ingestar.',
+    ].filter(Boolean).join(' ');
   }
 
   /* `{valor: categoria}` de lo elegido en el bloque de esta fila, o `null`
@@ -2723,14 +2913,21 @@ function abrirIngesta(destino, alTerminar) {
         + 'identificarlas.');
     }
 
+    // Los selectores listan las columnas del archivo; la evidencia se busca en
+    // las filas que viajan.
+    const nombres = nombresDeColumnas();
+    const elegida = (id) => {
+      const columna = $(id, caja).value;
+      return nombres.get(columna) ?? columna;
+    };
     const contacto = {
-      variable: $('#cons-contacto-var', caja).value,
+      variable: elegida('#cons-contacto-var'),
       valor_afirmativo: $('#cons-contacto-valor', caja).value.trim(),
       version_texto: ($('#cons-contacto-version', caja)?.value || '').trim(),
     };
     const misma = $('#cons-misma', caja).checked;
     const semantico = misma ? { ...contacto } : {
-      variable: $('#cons-semantico-var', caja).value,
+      variable: elegida('#cons-semantico-var'),
       valor_afirmativo: $('#cons-semantico-valor', caja).value.trim(),
       version_texto: ($('#cons-semantico-version', caja)?.value || '').trim(),
     };
@@ -2806,7 +3003,11 @@ function abrirIngesta(destino, alTerminar) {
     // texto) desde la última. Si solo cambió qué variables son demográficas,
     // el servidor ajusta la lista ya editada sin llamar a nadie (R-TEM.13):
     // retira las temáticas que salían solo de las variables marcadas.
-    const firma = JSON.stringify((cuerpo.preguntas || []).map((p) => [p.codigo, p.texto]));
+    // La firma sale de las filas y no del cuerpo, donde una demográfica viaja
+    // con otro nombre. Sin la que identifica: elegir otra cambia las preguntas.
+    const firma = JSON.stringify(filasDeVariables()
+      .filter((f) => !identifica(columnaDe(f)))
+      .map((f) => [codigoDe(f), textoDe(f)]).filter(([codigo, texto]) => codigo && texto));
     const proponer = esCarga && (tematicasElegidas === null || firma !== firmaDeLaPropuesta);
     // R-ING.1 — en el momento del clic, antes de que conteste el servidor:
     // preparar la revisión lee el archivo entero y, en una carga, le pide
@@ -3330,7 +3531,8 @@ function abrirIngesta(destino, alTerminar) {
           ...extraSav }
       // La evidencia del paso 4 viaja también con un .csv o un .xlsx: desde
       // la carga mixta (D93) cualquier archivo puede traer personas nuevas.
-      : { ...comun, filas: datosArchivo.filas,
+      : { ...comun,
+          filas: calidad.renombrarColumnas(datosArchivo.filas, nombresDeColumnas()),
           origen: datosArchivo.origen || undefined, ...extraSav };
   }
 
@@ -3362,17 +3564,16 @@ function abrirIngesta(destino, alTerminar) {
       avisarEnIngesta(alerta('Elegí la columna que identifica al respondente.'));
       return;
     }
-    // Fase 8 — con las decisiones de normalización elegidas y el texto
-    // original del archivo, que la ingesta guarda junto al editado.
-    const preguntas = $$('.pregunta-fila', preguntas$)
-      .map((fila, i) => preguntaDeFila(fila, i + 1))
-      .filter((p) => p.codigo && p.texto);
-
-    if (!preguntas.length) {
-      avisarEnIngesta(alerta(
-        'Cada pregunta necesita su código y su texto: el texto es lo que se embebe.'));
+    exigirCompletas = true;
+    filasDeVariables().forEach(marcarFaltantes);
+    const falta = loQueFalta();
+    if (falta) {
+      avisarEnIngesta(alerta(falta));
       return;
     }
+    // Fase 8 — con las decisiones de normalización elegidas y el texto
+    // original del archivo, que la ingesta guarda junto al editado.
+    const preguntas = preguntasAEnviar();
 
     // R-MAP.3 — los valores sin mapear se avisan **antes** de ingestar, con
     // cuánta gente afecta cada uno. Se puede seguir igual —un `99` de no

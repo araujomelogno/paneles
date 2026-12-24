@@ -451,6 +451,9 @@ td .btn, th .btn { white-space: nowrap; }
 .p-mapeo-pendiente.hay-pendientes { color: var(--orange); font-weight: 600; }
 
 .pregunta-fila .p-aviso { grid-column: 1 / -1; font-size: 0.72rem; color: var(--orange); font-weight: 600; margin-top: 0.15rem; }
+/* Lo que falta completar para poder ingestar. */
+.pregunta-fila [aria-invalid="true"] { border-color: var(--red); background: var(--red-light); }
+.pregunta-fila:has([aria-invalid="true"]) .p-aviso { color: var(--red); }
 @media (max-width: 860px) { .pregunta-fila { grid-template-columns: 1fr 1fr; } }
 
 /* ══ ALIAS DE ORIGEN (ficha del panelista) ══ */

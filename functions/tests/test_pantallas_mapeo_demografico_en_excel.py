@@ -63,15 +63,15 @@ def pagina(navegador, servidor_web, carga, ctx, actor):  # noqa: F811
     contexto.close()
 
 
-def _subir_csv(pagina, tmp_path, columnas, filas):
+def _subir_csv(pagina, tmp_path, columnas, filas, espera="GENERO"):
     archivo = tmp_path / "respuestas.csv"
     archivo.write_text(
         "\n".join(",".join(str(v) for v in f) for f in [columnas, *filas]),
         encoding="utf-8")
-    _subir(pagina, archivo)
+    _subir(pagina, archivo, espera)
 
 
-def _subir_xlsx(pagina, tmp_path, columnas, filas):
+def _subir_xlsx(pagina, tmp_path, columnas, filas, espera="GENERO"):
     archivo = tmp_path / "respuestas.xlsx"
     libro = openpyxl.Workbook()
     for fila in [columnas, *filas]:
@@ -85,14 +85,15 @@ def _subir_xlsx(pagina, tmp_path, columnas, filas):
         body=f"""const hoja = {json.dumps(matriz)};
             export const read = () => ({{ SheetNames: ['Hoja 1'], Sheets: {{ 'Hoja 1': hoja }} }});
             export const utils = {{ sheet_to_json: (h) => h }};"""))
-    _subir(pagina, archivo)
+    _subir(pagina, archivo, espera)
 
 
-def _subir(pagina, archivo):
+def _subir(pagina, archivo, espera):
     pagina.set_input_files("#archivo", str(archivo))
     pagina.wait_for_selector("#columna-id:not([disabled])")
     pagina.wait_for_function(
-        "[...document.querySelectorAll('.p-codigo')].some((c) => c.value === 'GENERO')")
+        "(codigo) => [...document.querySelectorAll('.p-codigo')].some((c) => c.value === codigo)",
+        arg=espera)
 
 
 def _fila(pagina, codigo):

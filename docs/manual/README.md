@@ -14,6 +14,11 @@ pantalla existe desde la fase 3 y el manual nunca la había cubierto. La parte
 de reglas se documenta breve, porque lo que se agregó en esta fase es el
 optimizador.
 
+> **Preguntas sin texto en un Excel · 2026-12-24.** PEDIDO de las preguntas sin
+> texto (D109). La 5.4 dice que un encabezado largo se propone como texto de su
+> pregunta, y que una sin texto **frena la ingesta** con su nombre. Sin capturas
+> nuevas; PDF regenerado.
+
 > **Envíos trabados · 2026-12-03.** PEDIDO de envíos trabados (D101). La 5.13
 > suma **un envío que no avanza**: cuándo se marca trabado y sus dos salidas,
 > reanudar lo que falta (sin repetirle el mensaje a nadie) o cerrarlo, las dos

@@ -280,6 +280,17 @@ def resumir(plan, filas, *, panel=None, evidencia=None, destino_tipo="encuesta",
     demograficas = {v: _canonica(m)
                     for v, m in (plan.get("demograficas") or {}).items()}
     columna_id = plan.get("columna_id")
+    # Las que identifican, con lo que se dice de cada una en «Excluidas»
+    # (D110). No se embeben nunca, vengan o no en la lista de variables.
+    identifican = {
+        plan.get("columna_respuesta"):
+            "es la columna del ID de respuesta: reconoce a la persona en la "
+            "carga siguiente y no va al store semántico",
+        columna_id:
+            "es la columna que identifica al respondente: resuelve a la "
+            "persona y no va al store semántico",
+    }
+    identifican.pop(None, None)
 
     texto_de = {p.get("codigo"): (p.get("texto") or "") for p in preguntas}
     tipo_de = {p.get("codigo"): p.get("tipo") for p in preguntas}
@@ -290,17 +301,14 @@ def resumir(plan, filas, *, panel=None, evidencia=None, destino_tipo="encuesta",
     for pregunta in preguntas:
         codigo = pregunta.get("codigo")
         marca = demograficas.get(codigo)
-        if marca is None and codigo == columna_id:
-            # La columna que identifica no se embebe nunca —el despivote la
-            # saltea—, aunque esté en la lista de variables (con un `.sav`,
-            # cuando se elige otra columna después de cargarlo). Listarla
-            # como «al store semántico» era falso, y el diagnóstico de calidad
-            # la revisaba como una abierta: el falso positivo de datos
-            # personales del PEDIDO del celular.
-            excluidas.append({
-                "codigo": codigo, "texto": texto_de.get(codigo),
-                "motivo": "es la columna que identifica al respondente: "
-                          "resuelve a la persona y no va al store semántico"})
+        if marca is None and codigo in identifican:
+            # La ruta ya las saca (`ingesta.sin_identificadoras`); acá se
+            # sostiene para quien arme el resumen con la lista entera.
+            # Listarla como «al store semántico» era falso, y el diagnóstico
+            # de calidad la revisaba como una abierta: el falso positivo de
+            # datos personales del PEDIDO del celular.
+            excluidas.append({"codigo": codigo, "texto": texto_de.get(codigo),
+                              "motivo": identifican[codigo]})
             continue
         if marca is None:
             al_semantico.append({
@@ -325,7 +333,8 @@ def resumir(plan, filas, *, panel=None, evidencia=None, destino_tipo="encuesta",
     declaradas = {p.get("codigo") for p in preguntas}
     for codigo in sorted(del_archivo - declaradas):
         excluidas.append({"codigo": codigo, "texto": None,
-                          "motivo": "no se declaró en la lista de variables"})
+                          "motivo": identifican.get(
+                              codigo, "no se declaró en la lista de variables")})
 
     # ── Las claves de dedup ──────────────────────────────────────────
     por_campo = _por_campo(demograficas)
@@ -339,13 +348,13 @@ def resumir(plan, filas, *, panel=None, evidencia=None, destino_tipo="encuesta",
     # marcado de una batería, sin los valores de no respuesta) el número que
     # se muestra es el que se va a escribir, no el de celdas con algo.
     # Lo que se va a embeber, y nada más: ni las marcadas como demográficas
-    # o de identidad y contacto (R3.9.d), ni la columna que identifica. El
+    # o de identidad y contacto (R3.9.d), ni las columnas que identifican. El
     # diagnóstico de calidad mira esto; mirar el archivo entero producía
     # advertencias sobre columnas que el flujo ya descartó, y una alarma que
     # salta de más enseña a no leerla.
     semanticas = [p for p in preguntas
                   if demograficas.get(p.get("codigo")) is None and p.get("codigo")
-                  and p.get("codigo") != columna_id]
+                  and p.get("codigo") not in identifican]
     descartes = {}
     respuestas = len(ingesta.despivotar(
         filas, [dict(p, texto=p.get("texto") or p.get("codigo"))
