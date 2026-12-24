@@ -6407,3 +6407,40 @@ nada ni decirlo. Escribir las opciones a mano tampoco la volvía a pedir.
 **Dónde vive.** `web/public/js/calidad.js`,
 `web/public/js/paginas/encuestas.js`. Pruebas:
 `functions/tests/test_pantallas_mapeo_demografico_en_excel.py`.
+
+## D108 · Una página que ya no se mira no escribe, no engancha y no navega
+
+Tarea «Corregir carrera al cambiar rápido de página». Solo pantalla: sin
+migración ni backend.
+
+**La causa.** Todas las páginas escribían en el mismo `#main`, y `abrir()` no
+sabía si su navegación seguía siendo la vigente. La página que terminaba de
+cargar después de que se cambió a otra la pisaba, con su contenido o con
+«Cannot set properties of null (setting 'innerHTML')». Lo mismo, menos
+visible, con los botones: «Guardar temáticas» de una ficha que llegaba tarde
+quedaba enganchado en la ficha de otra encuesta, y guardaba en la primera.
+
+- **Cada navegación estrena su `#main`** (`app.js`, `estrenarMain`). El
+  anterior sale del documento, y escribirle levanta `NavegacionVencida`: un
+  render que llega tarde se corta ahí en lugar de seguir de largo. Un error de
+  verdad de la página anterior no va a la pantalla, pero sigue en
+  `console.error`.
+- **Las páginas buscan en lo suyo** (`ui.buscadorDePagina`). Mientras están a
+  la vista, `$` busca en el documento, como siempre; después, solo en los
+  modales y en su propio `#main`. Hacía falta porque varias repiten ids
+  (`#cuerpo`, `#tabla`, `#nuevo`, `#resultado`).
+- **`contexto.irA` es de la navegación que lo recibió**: guardar algo o
+  terminar una ingesta vuelve a la ficha solo si se la sigue mirando. Antes,
+  una ingesta que terminaba sacaba de adelante a la página en que se estuviera.
+  `irAhora` navega siempre, y es para el borrado de carga, que se confirma en
+  un modal que también abre Encuestas.
+- **Lo que sigue solo se detiene al salir y se retoma al volver**: el avance de
+  una consulta completa se pintaba en el `#resultado` de la ficha de encuesta.
+
+**Lo que se descartó.** Cancelar los pedidos en `api.js`: cortaría también lo
+que sigue en segundo plano. Y esperar a que termine una página para abrir la
+otra: una lenta bloquearía el menú.
+
+**Dónde vive.** `web/public/js/app.js`, `web/public/js/ui.js`,
+`web/public/js/paginas/`. Pruebas:
+`functions/tests/test_pantallas_cambio_rapido_de_pagina.py`.

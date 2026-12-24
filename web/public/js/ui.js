@@ -5,6 +5,30 @@ export const $ = (sel, ctx = document) => ctx.querySelector(sel);
 export const $$ = (sel, ctx = document) => Array.from(ctx.querySelectorAll(sel));
 export const app$ = () => document.getElementById('app');
 
+/* D108 — lo que una página busca cuando ya no es la que se está mirando.
+
+   Cada navegación estrena su `#main` (`app.js`), así que la página anterior
+   queda afuera del documento con su carga a medias. Si al terminar buscara en
+   `document` encontraría la página **nueva**: varias repiten ids (`#cuerpo`,
+   `#tabla`, `#nuevo`), y le escribiría su contenido o le cambiaría un botón.
+
+   Mientras la página está a la vista se busca en el documento, como siempre.
+   Después, solo en lo que no es de ninguna página —un modal— y en lo suyo. */
+export function buscadorDePagina() {
+  let propio = null;
+  const vigente = () => !propio || propio.isConnected;
+  const todos = (sel, ctx) => {
+    if (ctx || vigente()) return $$(sel, ctx);
+    return [...$$(sel).filter((nodo) => !nodo.closest('#main')), ...$$(sel, propio)];
+  };
+  return {
+    $: (sel, ctx) => todos(sel, ctx)[0] ?? null,
+    $$: todos,
+    vigente,
+    usar: (main) => { if (main.isConnected) propio = main; },
+  };
+}
+
 /* Todo dato que viene de la base se escapa antes de entrar al DOM: en la
    bóveda hay texto libre cargado por operadores (nombre, observaciones). */
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => (

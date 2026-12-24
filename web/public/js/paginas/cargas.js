@@ -20,12 +20,16 @@
 
 import * as api from '../api.js';
 import {
-  $, $$, esc, encabezado, consentimientos, vacio, cargando, toast, alerta,
+  buscadorDePagina, esc, encabezado, consentimientos, vacio, cargando, toast, alerta,
   fechaCorta, fechaHora, modal, cerrarModal,
 } from '../ui.js';
 import { editorDeTematicas, chipsDeTematicas } from '../tematicas.js';
 import { editorDeClientes, chipsDeClientes } from '../clientes.js';
 import * as canales from '../canales.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 let filtro = { q: '', tematica_id: '' };
@@ -55,6 +59,7 @@ const ORIGEN_EN_CARGA = {
 };
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   if (ctx.contexto?.cargaId) return renderDetalle(main, ctx.contexto.cargaId);
   // R-TEM.7 — la taxonomía de temáticas se abre desde acá.
@@ -334,24 +339,24 @@ async function renderDetalle(main, cargaId) {
 
   if (puedeEditar()) {
     // R-CLI.2 — los clientes se editan después de creada la carga.
-    let clientes = editorDeClientes($('#clientes'), { iniciales: carga.clientes || [] });
+    let clientes = editorDeClientes($('#clientes', main), { iniciales: carga.clientes || [] });
     $('#guardar-clientes').onclick = async (e) => {
       const boton = e.currentTarget;
       boton.disabled = true;
       try {
         const nueva = await api.cargas.editar(carga.id, { clientes: clientes.valor() });
-        clientes = editorDeClientes($('#clientes'), { iniciales: nueva.clientes || [] });
-        $('#clientes-de-la-carga').innerHTML = chipsDeClientes(nueva.clientes || []);
-        $('#clientes-alerta').innerHTML = '';
+        clientes = editorDeClientes($('#clientes', main), { iniciales: nueva.clientes || [] });
+        $('#clientes-de-la-carga', main).innerHTML = chipsDeClientes(nueva.clientes || []);
+        $('#clientes-alerta', main).innerHTML = '';
         toast('Clientes guardados. Se ven en las fichas de sus panelistas.', 'ok');
       } catch (error) {
-        $('#clientes-alerta').innerHTML = alerta(error.message);
+        $('#clientes-alerta', main).innerHTML = alerta(error.message);
       } finally {
         boton.disabled = false;
       }
     };
     const opciones = { preguntasDisponibles, areas, puedeDesmarcar: puedeDesmarcarEspecial() };
-    let editor = editorDeTematicas($('#tematicas'), {
+    let editor = editorDeTematicas($('#tematicas', main), {
       ...opciones, vocabulario, iniciales: carga.tematicas,
     });
     $('#guardar-tematicas').onclick = async (e) => {
@@ -360,13 +365,13 @@ async function renderDetalle(main, cargaId) {
       try {
         const { tematicas } = await api.cargas.guardarTematicas(carga.id, editor.valor());
         const { items } = await api.tematicas.listar().catch(() => ({ items: vocabulario }));
-        editor = editorDeTematicas($('#tematicas'), {
+        editor = editorDeTematicas($('#tematicas', main), {
           ...opciones, vocabulario: items, iniciales: tematicas,
         });
-        $('#tematicas-alerta').innerHTML = '';
+        $('#tematicas-alerta', main).innerHTML = '';
         toast('Temáticas guardadas.', 'ok');
       } catch (error) {
-        $('#tematicas-alerta').innerHTML = alerta(error.message);
+        $('#tematicas-alerta', main).innerHTML = alerta(error.message);
       } finally {
         boton.disabled = false;
       }
@@ -380,17 +385,17 @@ async function renderDetalle(main, cargaId) {
       boton.textContent = 'Proponiendo…';
       try {
         const salida = await api.cargas.proponerTematicas(carga.id);
-        editor = editorDeTematicas($('#tematicas'), {
+        editor = editorDeTematicas($('#tematicas', main), {
           ...opciones, vocabulario,
           iniciales: editor.valor().map((t) => ({ ...t, es_especial: t.es_especial })),
           propuesta: salida.propuesta, aviso: salida.aviso,
         });
-        $('#tematicas-alerta').innerHTML = salida.propuesta.length ? alerta(
+        $('#tematicas-alerta', main).innerHTML = salida.propuesta.length ? alerta(
           'Claude propuso temáticas a partir de las preguntas guardadas. Revisalas: '
           + 'quitá las que no correspondan y apretá «Guardar temáticas». Nada se '
           + 'guardó todavía.', 'info') : '';
       } catch (error) {
-        $('#tematicas-alerta').innerHTML = alerta(error.message);
+        $('#tematicas-alerta', main).innerHTML = alerta(error.message);
       } finally {
         boton.disabled = false;
         boton.textContent = 'Proponer temáticas';
@@ -463,6 +468,9 @@ async function cargarPanelistas(cargaId, desde) {
    irreversible, y lo dice. Con una ingesta en curso no se puede; con un
    borrado a medias, confirmar lo reanuda. */
 export async function abrirBorrado(carga) {
+  // Se abre también desde la ficha de una encuesta o al detener una ingesta,
+  // con esta sección cerrada o nunca abierta (D108).
+  const alListado = () => (contexto.irAhora || contexto.irA)?.('cargas');
   const caja = modal({
     titulo: `Borrar la carga — ${carga.nombre}`,
     ancho: '640px',
@@ -570,12 +578,12 @@ export async function abrirBorrado(carga) {
       cerrarModal();
       if (salida.estado === 'terminado') {
         toast(`Se borró la carga «${carga.nombre}».`, 'ok');
-        contexto.irA('cargas');
+        alListado();
         return;
       }
       // Por la vía diferida: el avance por lotes, y al terminar, el listado.
       const { seguirTrabajo } = await import('./encuestas.js');
-      contexto.irA('cargas');
+      alListado();
       seguirTrabajo(salida.trabajo_id, { esCarga: true });
     } catch (error) {
       if (error.codigo === 'ingesta_en_curso' && error.detalle?.trabajo_id) {

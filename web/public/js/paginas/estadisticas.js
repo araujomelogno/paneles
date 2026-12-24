@@ -15,8 +15,12 @@
 
 import * as api from '../api.js';
 import {
-  $, esc, encabezado, cargando, alerta, modal, cerrarModal, fechaCorta,
+  buscadorDePagina, esc, encabezado, cargando, alerta, modal, cerrarModal, fechaCorta,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $ } = pantalla;
 
 const numero = (n) => (n == null ? '—' : Number(n).toLocaleString('es-UY'));
 
@@ -36,6 +40,7 @@ const dato = (etiqueta, texto, nota = '') => `
 const tarjeta = (etiqueta, valor, nota = '') => dato(etiqueta, numero(valor), nota);
 
 export async function render(main) {
+  pantalla.usar(main);
   main.innerHTML = encabezado('Estadísticas', 'de la base',
     'Los dos stores en una pantalla, sin pedir parámetros.')
     + cargando();
@@ -135,7 +140,7 @@ function pintar(main, d) {
       const [tipo, id] = boton.dataset.reprocesar.split(':');
       const { abrirReproceso } = await import('./reproceso.js');
       abrirReproceso({ tipo, id: Number(id), nombre: `${tipo} ${id}` },
-                     () => render(main));
+                     () => main.isConnected && render(main));
     };
   });
 }

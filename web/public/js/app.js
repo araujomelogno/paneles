@@ -289,17 +289,60 @@ export function irA(id, contexto) {
   abrir(id, contexto);
 }
 
-async function abrir(id, contexto) {
-  const main = $('#main');
+/* D108 — cada navegación escribe en un `#main` propio.
+
+   Todas las páginas escribían en el mismo nodo, y una que terminaba de cargar
+   después de que se cambió de página pisaba la nueva, con su contenido o con
+   su error. Ahora la anterior se queda con su nodo, fuera del documento.
+
+   Además se la corta: escribir en un `#main` reemplazado levanta
+   `NavegacionVencida`. Sin eso, una ficha que llega tarde seguiría de largo y
+   engancharía sus botones en la ficha que se abrió después. */
+class NavegacionVencida extends Error {}
+
+let mainVigente = null;
+
+function cerrarMain(main) {
   if (!main) return;
+  Object.defineProperty(main, 'innerHTML', {
+    configurable: true,
+    get: () => '',
+    set() { throw new NavegacionVencida('Se cambió de página antes de que terminara de cargar.'); },
+  });
+}
+
+function estrenarMain() {
+  const anterior = $('#main');
+  if (!anterior) return null;
+  const nuevo = anterior.cloneNode(false);
+  anterior.replaceWith(nuevo);
+  cerrarMain(anterior);
+  // Al volver a armar la app entera, el anterior ya no está en el documento.
+  if (mainVigente !== anterior) cerrarMain(mainVigente);
+  mainVigente = nuevo;
+  return nuevo;
+}
+
+async function abrir(id, contexto) {
+  const main = estrenarMain();
+  if (!main) return;
+  // Una página que ya no se mira tampoco navega: guardar algo o seguir una
+  // ingesta termina volviendo a su ficha, y si mientras tanto se pasó a otra
+  // página eso la sacaba de adelante. `irAhora` es para lo que se confirma en
+  // un modal que pudo abrirse desde otra sección.
+  const irADesdeAca = (...destino) => { if (main === mainVigente) irA(...destino); };
   main.innerHTML = cargando();
   const visibles = paginasDe(sesion.actor?.rol);
   const pagina = visibles.find((p) => p.id === id) || visibles[0] || PAGINAS[0];
   try {
-    await pagina.modulo.render(main, { actor: sesion.actor, irA, contexto });
+    await pagina.modulo.render(main, {
+      actor: sesion.actor, irA: irADesdeAca, irAhora: irA, contexto,
+    });
   } catch (error) {
+    if (error instanceof NavegacionVencida) return;
+    // El error de una página que ya no se mira no va a la pantalla, pero queda.
     console.error(error);
-    main.innerHTML = alerta(error.message || 'No se pudo cargar la página.');
+    if (main === mainVigente) main.innerHTML = alerta(error.message || 'No se pudo cargar la página.');
   }
 }
 

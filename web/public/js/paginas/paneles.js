@@ -2,10 +2,14 @@
 
 import * as api from '../api.js';
 import {
-  $, $$, esc, encabezado, consentimientos, token, vacio, cargando, toast,
+  buscadorDePagina, esc, encabezado, consentimientos, token, vacio, cargando, toast,
   modal, cerrarModal, leerFormulario, confirmar, activarTokens, fechaCorta,
   estado, alerta,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 let panelAbierto = null;
@@ -14,6 +18,7 @@ let conArchivados = false;
 const puedeGestionar = () => ['admin', 'operaciones'].includes(contexto.actor?.rol);
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   if (ctx.contexto?.panelId) return renderDetalle(main, ctx.contexto.panelId);
   panelAbierto = null;

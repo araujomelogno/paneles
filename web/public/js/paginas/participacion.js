@@ -13,8 +13,12 @@
 
 import * as api from '../api.js';
 import {
-  $, $$, esc, encabezado, vacio, cargando, alerta, token, fechaCorta, hace,
+  buscadorDePagina, esc, encabezado, vacio, cargando, alerta, token, fechaCorta, hace,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 let panelActual = null;
@@ -34,6 +38,7 @@ const TRAMOS_CONVOCATORIAS = {
 const pct = (n) => (n == null ? '—' : `${(n * 100).toFixed(1)} %`);
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   const { items: paneles } = await api.paneles.listar();
   if (!paneles.length) {

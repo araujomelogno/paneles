@@ -8,9 +8,13 @@
 
 import * as api from '../api.js';
 import {
-  $, $$, esc, encabezado, vacio, cargando, toast, modal, cerrarModal,
+  buscadorDePagina, esc, encabezado, vacio, cargando, toast, modal, cerrarModal,
   activarTokens, fechaCorta, fechaHora, estado, token,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 /* Por qué un alta quedó para decidir a mano. Las claves son las de
    `dedup.resolver`; una que no esté acá se muestra tal cual. */
@@ -24,6 +28,7 @@ let contexto = {};
 let filtroEstado = 'pendiente';
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   main.innerHTML = encabezado('Revisión', 'de altas',
     'Altas con coincidencia ambigua, esperando decisión humana.') + `

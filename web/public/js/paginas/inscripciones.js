@@ -23,10 +23,14 @@
 
 import * as api from '../api.js';
 import {
-  $, $$, esc, encabezado, vacio, cargando, alerta, token, toast, modal,
+  buscadorDePagina, esc, encabezado, vacio, cargando, alerta, token, toast, modal,
   cerrarModal, leerFormulario, fechaHora,
 } from '../ui.js';
 import * as listaNegra from '../lista_negra.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 let solapa = 'pendientes';
@@ -38,6 +42,7 @@ const RESOLUCION = {
 };
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   main.innerHTML = encabezado('Inscripciones', 'de la landing',
     'Quién se inscribió por el formulario público y con qué versión del consentimiento.') + `

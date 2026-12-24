@@ -8,9 +8,13 @@
 
 import * as api from '../api.js';
 import {
-  $, $$, esc, encabezado, vacio, cargando, alerta, token, toast, modal,
+  buscadorDePagina, esc, encabezado, vacio, cargando, alerta, token, toast, modal,
   cerrarModal, leerFormulario, confirmar, fechaCorta, fechaHora,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 let solapa = 'premios';
@@ -33,6 +37,7 @@ const ESTADO_CANJE = {
 };
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   main.innerHTML = encabezado('Gamificación', 'puntos y premios',
     'Los puntos se ganan por participación de calidad. El saldo es la suma de los movimientos.') + `

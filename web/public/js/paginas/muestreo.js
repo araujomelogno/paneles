@@ -24,9 +24,13 @@
 
 import * as api from '../api.js';
 import {
-  $, $$, esc, encabezado, vacio, cargando, alerta, token, toast, modal,
+  buscadorDePagina, esc, encabezado, vacio, cargando, alerta, token, toast, modal,
   cerrarModal, leerFormulario, fechaCorta,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 let panelActual = null;
@@ -36,6 +40,7 @@ let ultimaPropuesta = null;
 const DIMENSIONES = { sexo: 'Sexo', tramo_etario: 'Tramo etario', localidad: 'Localidad' };
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   const { items: paneles } = await api.paneles.listar();
   if (!paneles.length) {

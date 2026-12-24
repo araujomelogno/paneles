@@ -15,15 +15,20 @@ import { editorDeClientes, chipsDeClientes } from '../clientes.js';
 import * as canales from '../canales.js';
 import * as estudio from '../estudio.js';
 import {
-  $, $$, esc, encabezado, token, vacio, cargando, toast, modal, cerrarModal,
+  buscadorDePagina, esc, encabezado, token, vacio, cargando, toast, modal, cerrarModal,
   leerFormulario, activarTokens, fechaCorta, fechaHora, estado, alerta, confirmar,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 
 const ESTADO_ETIQUETA = { borrador: 'Borrador', en_campo: 'En campo', cerrada: 'Cerrada' };
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   if (ctx.contexto?.encuestaId) return renderDetalle(main, ctx.contexto.encuestaId);
 
@@ -206,6 +211,9 @@ const puedeEditarEstudio = () => ['admin', 'operaciones', 'analista'].includes(c
 const puedeBorrarEncuesta = () => ['admin', 'dpo'].includes(contexto.actor?.rol);
 
 async function renderDetalle(main, encuestaId) {
+  // D108 — `contexto` es del módulo: con otra ficha abierta ya es el de ella,
+  // y volver a esta la sacaría de la pantalla. Este es el de esta ficha.
+  const { irA } = contexto;
   main.innerHTML = cargando();
   const encuesta = await api.encuestas.ver(encuestaId);
   const independiente = encuesta.tipo === 'independiente';
@@ -354,7 +362,7 @@ async function renderDetalle(main, encuestaId) {
   $('#volver').onclick = () => contexto.irA('encuestas');
   // R-CF.1 — el estado en cualquier dirección; cada cambio queda registrado.
   $('#estado-encuesta')?.addEventListener('change', (e) => cambiarEstadoDeEncuesta(
-    encuestaId, e.target.value, () => contexto.irA('encuestas', { encuestaId })));
+    encuestaId, e.target.value, () => irA('encuestas', { encuestaId })));
   $('#historial-estado').onclick = () => abrirHistorialDeEstado(encuestaId);
   $('#borrar-encuesta')?.addEventListener('click', () => abrirBorradoDeEncuesta(encuesta));
   $('#editar-estudio')?.addEventListener('click', () => abrirDatosDeEncuesta(encuesta));
@@ -370,7 +378,7 @@ async function renderDetalle(main, encuestaId) {
     try {
       const salida = await api.encuestas.vincularAlchemer(encuestaId);
       toast(salida.aviso || 'Cuestionario actualizado desde Alchemer.', salida.aviso ? 'err' : 'ok');
-      contexto.irA('encuestas', { encuestaId });
+      irA('encuestas', { encuestaId });
     } catch (error) {
       toast(error.message, 'err');
       e.currentTarget.disabled = false;
@@ -382,19 +390,22 @@ async function renderDetalle(main, encuestaId) {
       api.tematicas.listar().catch(() => ({ items: [] })),
       api.tematicas.taxonomia().catch(() => ({ areas: [] })),
     ]);
-    let editor = editorDeTematicas($('#tematicas'), {
+    // D108 — si mientras tanto se abrió otra encuesta, lo que sigue
+    // engancharía los botones de esta en la ficha de la otra.
+    if (!main.isConnected) return;
+    let editor = editorDeTematicas($('#tematicas', main), {
       vocabulario, areas, iniciales: encuesta.tematicas || [], puedeDesmarcar: false,
     });
     $('#guardar-tematicas').onclick = async (e) => {
       e.currentTarget.disabled = true;
       try {
         const { tematicas } = await api.encuestas.guardarTematicas(encuestaId, editor.valor());
-        editor = editorDeTematicas($('#tematicas'), {
+        editor = editorDeTematicas($('#tematicas', main), {
           vocabulario, areas, iniciales: tematicas, puedeDesmarcar: false });
-        $('#tematicas-alerta').innerHTML = '';
+        $('#tematicas-alerta', main).innerHTML = '';
         toast('Temáticas guardadas.', 'ok');
       } catch (error) {
-        $('#tematicas-alerta').innerHTML = alerta(error.message);
+        $('#tematicas-alerta', main).innerHTML = alerta(error.message);
       } finally {
         e.currentTarget.disabled = false;
       }
@@ -408,14 +419,14 @@ async function renderDetalle(main, encuestaId) {
       boton.textContent = 'Proponiendo…';
       try {
         const salida = await api.encuestas.tematicasDesdeAlchemer(encuestaId);
-        editor = editorDeTematicas($('#tematicas'), {
+        editor = editorDeTematicas($('#tematicas', main), {
           vocabulario, areas, iniciales: editor.valor(), puedeDesmarcar: false,
           propuesta: salida.propuesta, aviso: salida.aviso });
-        $('#tematicas-alerta').innerHTML = salida.propuesta.length ? alerta(
+        $('#tematicas-alerta', main).innerHTML = salida.propuesta.length ? alerta(
           'Claude propuso temáticas a partir del cuestionario de Alchemer. Revisalas y '
           + 'apretá «Guardar temáticas»: nada se guardó todavía.', 'info') : '';
       } catch (error) {
-        $('#tematicas-alerta').innerHTML = alerta(error.message);
+        $('#tematicas-alerta', main).innerHTML = alerta(error.message);
       } finally {
         boton.disabled = false;
         boton.textContent = 'Proponer desde Alchemer';
@@ -425,7 +436,7 @@ async function renderDetalle(main, encuestaId) {
 
   $('#convocar')?.addEventListener('click', () => convocar(encuestaId));
   $('#agregar-panelistas')?.addEventListener('click', () => abrirAgregarPanelistas(
-    encuesta, () => contexto.irA('encuestas', { encuestaId })));
+    encuesta, () => irA('encuestas', { encuestaId })));
   // R-AU.2 — la consulta se arma en la sección Consultas, con el criterio que
   // deja afuera a quien ya está en la audiencia puesto de antemano.
   $('#agregar-desde-consulta')?.addEventListener('click', () => contexto.irA('consultas', {
@@ -455,9 +466,10 @@ async function renderDetalle(main, encuestaId) {
   // El trabajo se busca por su destino (la carga), no por algo que esta
   // pantalla hubiera guardado.
   for (const carga of encuesta.cargas || []) {
+    if (!main.isConnected) return;
     // eslint-disable-next-line no-await-in-loop
     if (await retomarCargaEnCurso('carga', carga.id,
-      { alTerminar: () => contexto.irA('encuestas', { encuestaId }) })) break;
+      { main, alTerminar: () => irA('encuestas', { encuestaId }) })) break;
   }
 }
 
@@ -602,6 +614,7 @@ async function ofrecerRespuestasDeWhatsapp(encuesta) {
 }
 
 function abrirObtenerWhatsapp(encuesta, resumen) {
+  const { irA } = contexto; // el de esta ficha: la ingesta termina mucho después
   const caja = modal({
     titulo: `Respuestas de WhatsApp — ${encuesta.nombre}`,
     ancho: '560px',
@@ -638,7 +651,7 @@ function abrirObtenerWhatsapp(encuesta, resumen) {
             });
             cerrarModal();
             abrirCargaDePanelistas(carga,
-              () => contexto.irA('encuestas', { encuestaId: encuesta.id }), null,
+              () => irA('encuestas', { encuestaId: encuesta.id }), null,
               { archivo, aviso: (datos.avisos || []).join(' ') || null });
           } catch (error) {
             $('#wa-alerta', caja).innerHTML = alerta(error.message);
@@ -651,6 +664,7 @@ function abrirObtenerWhatsapp(encuesta, resumen) {
 }
 
 function abrirNuevaCarga(encuesta) {
+  const { irA } = contexto; // el de esta ficha: la ingesta termina mucho después
   const caja = modal({
     titulo: `Ingestar respuestas — ${encuesta.nombre}`,
     ancho: '560px',
@@ -675,7 +689,7 @@ function abrirNuevaCarga(encuesta) {
             });
             cerrarModal();
             abrirCargaDePanelistas(carga,
-              () => contexto.irA('encuestas', { encuestaId: encuesta.id }));
+              () => irA('encuestas', { encuestaId: encuesta.id }));
           } catch (error) {
             $('#carga-alerta', caja).innerHTML = alerta(error.message);
           }
@@ -807,6 +821,9 @@ export async function retomarCargaEnCurso(destinoTipo, destinoId, opciones = {})
     });
     const ultima = (items || [])[0];
     if (!ultima || ultima.terminal) return null;
+    // D108 — el avance se pinta en la página que lo pidió: si ya se cambió de
+    // página no hay dónde, y se retoma al volver.
+    if (opciones.main && !opciones.main.isConnected) return null;
     await reanudarIngesta(ultima.trabajo_id,
                           { esCarga: destinoTipo === 'carga', ...opciones });
     return ultima;
@@ -3578,7 +3595,9 @@ const MS_ENTRE_CONSULTAS = 2000;
    mientras la carga avanza, que es exactamente lo que esta entrega vino a
    arreglar. */
 function cajaDeAvance() {
-  let caja = $('#resultado');
+  // En el documento, no en lo de este módulo: a la ingesta la abren también
+  // Panelistas y Cargas.
+  let caja = document.getElementById('resultado');
   if (!caja) {
     caja = document.createElement('div');
     caja.id = 'resultado';

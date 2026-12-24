@@ -25,9 +25,13 @@ import {
   configurarCruces, pintarCruce, opcionesDeCruce, engancharVistasDeCruce,
 } from './composicion.js';
 import {
-  $, $$, esc, encabezado, token, vacio, cargando, toast, modal, cerrarModal,
+  buscadorDePagina, esc, encabezado, token, vacio, cargando, toast, modal, cerrarModal,
   leerFormulario, alerta, activarTokens, fechaCorta, confirmar,
 } from '../ui.js';
+
+// D108 — busca en lo suyo si ya se cambió de página.
+const pantalla = buscadorDePagina();
+const { $, $$ } = pantalla;
 
 let contexto = {};
 
@@ -162,6 +166,7 @@ const ETAPAS = {
 /* ── Render ─────────────────────────────────────────────────────── */
 
 export async function render(main, ctx) {
+  pantalla.usar(main);
   contexto = ctx;
   if (ctx.contexto?.agregarA) {
     // R-AU.2 — viene de «Agregar audiencia desde una consulta»: el criterio
@@ -1114,7 +1119,8 @@ async function seguirEjecucion(id) {
     $('#resultado').innerHTML = alerta(error.message);
     return;
   }
-  if (ejecucionAbierta !== id || !$('#resultado')) return;
+  // Al volver a la sección se retoma: `ejecucionAbierta` queda.
+  if (ejecucionAbierta !== id || !pantalla.vigente()) return;
   $('#resultado').innerHTML = progresoHtml(estado);
   engancharProgreso(estado);
   if (!estado.terminal) {
@@ -1188,7 +1194,7 @@ async function abrirResultadoCompleto(id, pagina, estado) {
     ultimoResultado = await api.consultas.ejecucion(id, { pagina, por_pagina: definicion.limite });
     await resolverColumnas(ultimoResultado);
     pintarResultado(ultimoResultado);
-    if (estado && !estado.terminal) {
+    if (estado && !estado.terminal && pantalla.vigente()) {
       $('#resultado').insertAdjacentHTML('afterbegin', progresoHtml(estado));
       engancharProgreso(estado);
       sondeo = setTimeout(() => seguirEjecucion(id), 8000);
